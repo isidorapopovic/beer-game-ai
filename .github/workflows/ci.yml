@@ -35,3 +35,6 @@ jobs:
 
       - name: Run automated tests
         run: npm test
+
+      - name: Build production assets
+        run: npm run build
