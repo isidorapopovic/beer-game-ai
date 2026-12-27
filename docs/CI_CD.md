@@ -50,7 +50,7 @@ The official [`actions/checkout` releases](https://github.com/actions/checkout/r
 
 ## Protect main ruleset
 
-The active repository ruleset named **Protect main** applies to the default branch. It requires pull requests and has a strict required status check named **`install`**. This name is the job identifier in the workflow above. The ruleset also prevents branch deletion and non-fast-forward updates. It currently requires zero approving reviews; the pull request requirement does not itself require an approval.
+The repository ruleset named **Protect main** was verified during the PR #2 protection test. At that time it applied to the default branch, required pull requests, and required the strict status check **`install`** (the CI job identifier above). It also prevented branch deletion and non-fast-forward updates and required zero approving reviews. The rule was not re-read from GitHub during this final review, so confirm its current state in repository settings before relying on it for a release.
 
 When `install` fails, GitHub blocks merging. Once the check succeeds for the current pull request commit, the failed-check block clears, subject to any other repository merge requirements.
 
@@ -91,7 +91,7 @@ The build command runs `tsc -b && vite build`. It checks TypeScript project refe
 
 ## Continuous Delivery (CD)
 
-The separate workflow is [`.github/workflows/cd.yml`](../.github/workflows/cd.yml). It prepares downloadable build artifacts; it does not deploy the app.
+The separate workflow is [`.github/workflows/cd.yml`](../.github/workflows/cd.yml). It builds and uploads commit-associated artifacts on pushes to `main`, then asks Render to deploy that same source commit and verifies the public service.
 
 ### Trigger and build
 
@@ -111,7 +111,7 @@ When this workflow runs successfully, it is configured to upload two separate ar
 
 The backend package is staged in the runner's temporary directory from an explicit file list. The staging list excludes `.env`, real environment values, API keys, logs, tests, `node_modules`, and unrelated project files. The backend uses Node built-ins and does not need an npm dependency installation at runtime.
 
-The frontend upload paths share `dist/` as their common root, so its expected archive layout is `index.html` plus `assets/` at the top level. The backend archive is expected to contain `server/`, `src/`, and `package.json` at its top level. To reconstruct an application after downloading matching SHA artifacts, make an application directory, create `dist/`, and extract the frontend archive contents there. Extract the backend archive at the application root, so `dist/`, `server/`, `src/`, and `package.json` are siblings. Run `node server/secureApp.mjs` with Node.js 24 and provide `GEMINI_API_KEY` through the runtime environment if AI requests are needed. The server currently binds to `127.0.0.1:3001`; a hosting setup will need to account for that. The workflow does not configure a host, publish an image, or deploy either artifact. See the official [upload-artifact path documentation](https://github.com/actions/upload-artifact#upload-using-multiple-paths-and-exclusions) for how paths are laid out in the downloaded archive.
+The frontend upload paths share `dist/` as their common root, so its expected archive layout is `index.html` plus `assets/` at the top level. The backend archive is expected to contain `server/`, `src/`, and `package.json` at its top level. To reconstruct an application after downloading matching SHA artifacts, make an application directory, create `dist/`, and extract the frontend archive contents there. Extract the backend archive at the application root, so `dist/`, `server/`, `src/`, and `package.json` are siblings. Run `NODE_ENV=production npm start` with Node.js 24 and provide `GEMINI_API_KEY` through the runtime environment if AI requests are needed. The production server reads `PORT` (default 3001) and binds to `0.0.0.0`; production browser POSTs also require `PUBLIC_ORIGIN` to match the public HTTPS origin. See [Production deployment](PRODUCTION_DEPLOYMENT.md) for the Render runtime settings and local smoke checks. See the official [upload-artifact path documentation](https://github.com/actions/upload-artifact#upload-using-multiple-paths-and-exclusions) for how paths are laid out in the downloaded archive.
 
 ### GitHub Actions artifact verification
 
@@ -177,19 +177,101 @@ To download the verified artifacts (they are retained for seven days):
 
 On 2026-12-27, `npm ci` completed locally with Node.js `v24.21.0` and npm `11.19.0`, then `npm run build` passed. The install reported the two dependency advisories and the unapproved `esbuild` install script described below. Vite generated `dist/index.html`, one JavaScript asset, and one CSS asset. A local packaging simulation using the workflow's file selections produced three frontend files and 21 backend files. The selected backend modules had no missing relative imports. The uploaded artifacts were later downloaded and verified separately above. The install advisories remain unresolved.
 
+### Continuous Deployment
+
+The `deploy` job in `cd.yml` runs only after the `build` job succeeds. The build job includes the production build, output validation, and both SHA-named artifact uploads. The deploy job targets the `production` GitHub environment and requests that Render deploy the exact `github.sha` commit. It then polls Render until the deploy is live or fails and checks that the reported live commit matches the workflow commit. After that, the job retries public HTTPS checks for the frontend and existing `/api/agent/status` route; it does not call Gemini.
+
+### CD workflow configuration, line by line
+
+| YAML setting or step | Purpose |
+| --- | --- |
+| `name: Continuous Delivery` | Names the workflow in the Actions interface; the workflow now includes deployment after artifact delivery. |
+| `on.push.branches: [main]` | Starts this workflow only for a push to `main`, including a merge commit. A pull request event alone cannot deploy production. |
+| Workflow `permissions: contents: read` | Grants the build job the minimum GitHub repository access needed by checkout. |
+| `concurrency.group: production-render` | Puts production runs in one concurrency group. |
+| `cancel-in-progress: false` | Does not interrupt a deployment already running. GitHub keeps at most one running and one pending run in a group; a newer pending run can replace an older pending run. |
+| `jobs.build` | Builds and packages the source commit that triggered this push. |
+| `runs-on: ubuntu-latest` / `timeout-minutes: 15` | Uses a GitHub-hosted Ubuntu runner and bounds build time. |
+| `actions/checkout@v7` | Checks out the triggering commit. |
+| `actions/setup-node@v7` | Selects Node.js 24 for npm commands and uses the lockfile-based npm download cache. |
+| `npm ci` | Installs the exact dependency tree in `package-lock.json`. |
+| `npm run build` | Runs the production TypeScript and Vite build. |
+| Build output validation | Requires a non-empty `dist/index.html` and at least one file in `dist/assets/`. |
+| Frontend artifact upload | Uploads `dist/index.html` and assets as `frontend-${{ github.sha }}` for seven days, excluding hidden files, env/log/credential-named files, and source maps. |
+| Backend package step | Copies an explicit runtime file list into the runner temp directory and writes a minimal ESM `package.json`; it excludes `.env`, logs, tests, `node_modules`, and unrelated project files. |
+| Backend artifact upload | Uploads that package as `backend-${{ github.sha }}` for seven days. |
+| `jobs.deploy.needs: build` | Prevents deployment until the build, validation, packaging, and both artifact uploads all succeed. |
+| `environment.name: production` | Associates the deploy job with GitHub's production environment so environment secrets, variables, branch rules, and optional reviewers can gate it. |
+| Deploy-job `permissions: {}` | Gives the deploy job no GitHub token permissions; it calls Render with the separate scoped Render credential. |
+| `${{ secrets.RENDER_API_KEY }}` | Supplies the Render API key as a masked environment secret, never as a checked-in literal. |
+| `${{ vars.RENDER_SERVICE_ID }}` | Supplies the Render service ID as non-secret environment configuration. |
+| Render API `commitId: $GITHUB_SHA` | Tells Render to build/deploy the exact commit that triggered this workflow, rather than whichever commit is latest when Render processes the request. |
+| Render deploy polling | Checks the deployment every 10 seconds for up to 30 minutes, fails on Render terminal failure states, and requires Render's live commit ID to equal `GITHUB_SHA`. |
+| `${{ vars.PUBLIC_APP_URL }}` | Supplies the public HTTPS origin used for the post-deployment checks; it must have no path. |
+| HTTPS frontend smoke check | Retries up to 12 times, requires HTTP 200 and an HTML document, and uses a 5-second connect timeout and 10-second request timeout. |
+| Backend readiness smoke check | Retries the existing `/api/agent/status` route with the same timing. It requires HTTP 200, `provider: gemini`, and `configured: true`; it makes no Gemini generation request. |
+
+No third-party deploy action or new npm dependency was added. The deploy job's `curl`, `jq`, and shell utilities come from the Ubuntu runner. The frontend/backend artifacts are not inputs to Render's Git-backed service; Render rebuilds the same source SHA. This means GitHub's artifacts and Render's build correspond to one commit but aren't guaranteed byte-identical.
+
+The Render Git-backed service cannot consume the existing GitHub frontend/backend artifacts directly. They remain useful as retained delivery outputs and must upload successfully before deployment, while Render builds the specified source commit itself. Thus deployment uses the exact validated source commit, but Render's independently produced build is not byte-for-byte the GitHub artifact.
+
+The workflow uses a single production concurrency group and does not cancel an active run. This serializes workflows targeting production and lets the latest queued workflow proceed after the active deployment. Configure Render auto-deploy to **Off** so a separate provider-side deploy cannot race the GitHub Actions deployment.
+
+### Configure GitHub manually before enabling deployment
+
+1. In repository **Settings → Environments**, create an environment named `production`.
+2. Restrict deployments to the `main` branch. Add required reviewers if production should wait for a human approval after the build succeeds.
+3. Add the environment secret `RENDER_API_KEY`. Create a Render scoped API key with only **Deploys: Run** permission for the workspace containing this service. That scope can also cancel and roll back deployments, so protect access to the GitHub environment.
+4. Add the environment variable `RENDER_SERVICE_ID` with the Render web service ID (usually starts with `srv-`). The ID is configuration, not a credential.
+5. Add the environment variable `PUBLIC_APP_URL` with the public HTTPS origin and no path. The smoke check uses it for `/` and `/api/agent/status`.
+6. In Render service settings, confirm automatic deploys are off. The GitHub job will request the commit explicitly.
+7. Confirm the Render service's Git repository and branch point to this repository's `main`, and its Node 24 build/start settings and runtime secrets match [the production deployment guide](PRODUCTION_DEPLOYMENT.md).
+
+Do not put `RENDER_API_KEY` in repository files, workflow YAML, build arguments, or logs. Fork pull requests do not receive this production environment secret, and this workflow has only a `push` trigger for `main`; pull requests cannot invoke the deploy job.
+
+The Render service must have its own automatic deploy setting **Off**; otherwise it can start a provider-side deployment independently of this workflow. The existing provider configuration (service ID, URL, disk, and app environment) is outside Git and must be confirmed in Render's dashboard.
+
 ### Delivery versus deployment
 
-Continuous Delivery in this repository means building and retaining downloadable artifacts that are ready for a later release. Continuous Deployment would automatically publish or install the application into a live environment after successful checks. No deployment target, credentials, publish step, or automatic release is configured here.
+Continuous Delivery retains downloadable build artifacts. Continuous Deployment goes one step further and asks Render to publish the merged `main` commit automatically after production build and packaging succeed. GitHub Actions reports a failed Render request, failed Render build/release, a mismatched deployed SHA, or a timeout as a failed deploy job. No repository secrets or settings are included in this code change; configure them manually as above.
+
+The post-deployment smoke check also fails the job if the public frontend or backend status endpoint does not become ready within its retry window. A red smoke-check step can happen after Render has already switched to the new version; inspect the provider's deploy and health logs before deciding whether to use Render's manual rollback. See [Production deployment](PRODUCTION_DEPLOYMENT.md) for failure diagnosis and rollback instructions. Render rollback reuses a retained Render build; the seven-day GitHub artifacts are separate and do not extend that retention.
 
 ## Secrets and external services
 
-The CI workflow does not reference GitHub Actions secrets or load `.env`. Its automated tests use mocks and do not require a real Gemini API key, paid API calls, or external provider services. Live smoke checks are not part of `npm test` or this workflow.
+The CI workflow does not reference GitHub Actions secrets or load `.env`. Its automated tests use mocks and do not require a real Gemini API key, paid API calls, or external provider services. The post-deployment HTTP smoke check is part of the CD workflow; it calls only the frontend and the existing status endpoint, not Gemini's generation API.
 
 ## Known limitations and dependency advisories
 
-- CI verifies code, and CD builds and uploads downloadable artifacts; neither workflow deploys or publishes a release. Live Gemini checks and browser automation are not part of CI.
+- CI verifies pull request changes. CD builds and uploads artifacts, deploys the intended source commit to Render, then checks public HTTP readiness. Neither workflow makes a live Gemini generation request or runs browser automation.
 - A registry-connected `npm audit --json` on 2026-12-27 found two advisories in development dependencies:
   - **Moderate — `semver@6.3.1` ReDoS** (`GHSA-rfgr-cjwv-66j6`). The dependency path is `@vitejs/plugin-react` → `@babel/core` / `@babel/helper-compilation-targets` → `semver`. The advisory concerns CPU use when crafted, long version-range strings are passed to range-parsing APIs. The project does not directly import `semver`; this is build tooling, so the likely exposure is local development or builds if untrusted ranges reach the parser. The advisory lists `semver@6.3.2` as fixed for the 6.x line. The declared transitive range allows that version, but the lockfile currently pins 6.3.1.
   - **Critical — `vite@7.3.7` network-exposed dev-server RCE** (`GHSA-p4f5-76q4-ffq7`). Vite is a direct development dependency and is used by `npm run dev`, `npm run build`, and local smoke tooling. The advisory says an attacker must be able to reach a Vite dev server that has explicitly been exposed to the network. This repository's Vite config does not set `server.host`; the Vite smoke server binds to `127.0.0.1`. Avoid exposing the dev server until patched. The advisory lists `vite@7.3.8` as fixed for the 7.x line. `package.json` permits that patch, but the lockfile currently pins 7.3.7.
 - The same install reported that `esbuild@0.28.2` has an unapproved `postinstall` script (`node install.js`) under npm's `allowScripts` policy. npm skips unapproved dependency install scripts by default. The installed esbuild executable ran successfully and reported version 0.28.2, but this check does not establish that skipping the script is safe in every clean environment. Review and explicitly approve only after checking the package's script and clean-install behavior. No approval policy or dependencies have been changed as part of this CI work.
+- A fresh `npm audit --json` in this final review confirmed the same two advisories and reported `fixAvailable: true` for both: one moderate transitive `semver@6.3.1` issue and one critical direct development dependency `vite@7.3.7` issue. `npm explain semver` confirmed paths through `@babel/core` and `@babel/helper-compilation-targets`, under `@vitejs/plugin-react`; `npm explain vite` confirmed the direct root dev dependency. The dependency remediation branch is separate and has not been merged into this `main` base; do not assume these advisories are resolved here.
 - The workflow references `actions/checkout@v7` and `actions/setup-node@v7`, which use the Node.js 24 action runtime. [Run 52129642209](https://github.com/isidorapopovic/beer-game-ai/actions/runs/52129642209) passed with these action versions. Earlier runs on v4 reported a Node.js 20 deprecation warning.
+
+## Complete lifecycle and evidence status
+
+1. Create a feature branch from an up-to-date `main` and make the change there.
+2. Open a pull request targeting `main`. The PR trigger starts `ci.yml`.
+3. CI runs `npm ci`, `npm run typecheck`, `npm test`, and `npm run build` in order. Any failure makes the `install` job check fail.
+4. The **Protect main** ruleset requires a pull request and the `install` status check. A failed check blocks merging; a passing check clears that check's block. This exact behavior was tested with PR #2. It is a GitHub repository setting, not created by workflow code.
+5. Merge only after review and passing required checks. The merge push to `main` starts `cd.yml`; the PR itself does not trigger production deployment.
+6. The CD build validates the frontend and uploads matching-SHA frontend and backend artifacts, each retained for seven days.
+7. Only after both uploads succeed does the deploy job ask Render to deploy `github.sha` and verify that Render reports that SHA live.
+8. The deploy job then retries the public HTTPS page and readiness endpoint. A failure fails the job but does not perform an automatic rollback.
+9. If production is unhealthy, inspect Render's deploy logs and use the documented manual Render rollback to an eligible prior successful deployment.
+
+### What has actually been verified
+
+| Item | Evidence and scope |
+| --- | --- |
+| Required `install` check blocks on failure and passes after correction | PR #2 failure [run 52118868628](https://github.com/isidorapopovic/beer-game-ai/actions/runs/52118868628) and pass [run 52118964951](https://github.com/isidorapopovic/beer-game-ai/actions/runs/52118964951). The temporary PR was closed without merging. The ruleset was verified at that time; it was not re-read from GitHub during this final local review. |
+| CI commands including production build | [PR #1 run 52129642209](https://github.com/isidorapopovic/beer-game-ai/actions/runs/52129642209) passed the `install` job for the then-current workflow. |
+| Artifact build, contents, SHA names, and seven-day retention | [CD run 52135156846](https://github.com/isidorapopovic/beer-game-ai/actions/runs/52135156846) and the downloaded artifact inspection above, for merge commit `1bc817d28661e8ed882ae401db755e37f4b2eea0`. This predates the Render deployment and public smoke-check steps. |
+| Current local CI and package checks | In this final review, `npm ci`, `npm run typecheck`, `npm test` (501 passed, 0 failed), and `npm run build` succeeded. I reconstructed the selected delivery files in a temporary directory (21 backend files and 3 frontend files), started that package, and got HTTP 200 HTML plus `configured: true` from `/api/agent/status` using a dummy key. No Gemini call was made; the temporary directory was removed. |
+| Current registry audit | `npm audit --json` completed against the registry and confirmed two advisories: moderate transitive `semver@6.3.1` and critical direct dev dependency `vite@7.3.7`; both report a compatible fix available. `npm explain` confirmed their dependency paths. No dependency changes were made on this branch. |
+| Render deployment and public HTTPS smoke check | Configured in this branch, but not yet run. The branch has not been pushed and no production deploy was triggered. Provider secrets/settings and the public HTTPS URL were not verified in this review. |
+
+Therefore, the local workflow/configuration and local smoke path are checked, while the newest GitHub required-check result and the new Render deployment/public HTTPS probe remain pending a push, PR run, and later reviewed merge to `main`.
