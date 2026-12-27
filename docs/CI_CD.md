@@ -28,11 +28,11 @@ The workflow is defined in [`.github/workflows/ci.yml`](../.github/workflows/ci.
 | `timeout-minutes: 15` | Stops the job if it runs longer than 15 minutes. |
 | `steps:` | Begins the ordered list of actions and commands in the job. |
 | `name: Check out repository` | Labels the first step in the Actions log. |
-| `uses: actions/checkout@v4` | Downloads the repository contents onto the runner. |
+| `uses: actions/checkout@v7` | Uses the current v7 action line to download the repository contents onto the runner. Its action code runs on Node.js 24. |
 | `name: Set up Node.js` | Labels the Node setup step. |
-| `uses: actions/setup-node@v4` | Installs and configures Node.js for later steps. |
+| `uses: actions/setup-node@v7` | Uses the current v7 action line to install and configure Node.js for later steps. Its action code runs on Node.js 24. |
 | `with:` | Starts the inputs passed to the Node setup action. |
-| `node-version: 24` | Selects Node.js 24. |
+| `node-version: 24` | Selects Node.js 24 for the project commands such as `npm ci`, tests, and build. This is separate from the Node.js runtime used internally to execute the setup action. |
 | `cache: npm` | Enables the npm download cache through the Node setup action. It caches downloaded package data, not the installed `node_modules` directory. |
 | `cache-dependency-path: package-lock.json` | Uses the lockfile to calculate the cache key. When the lockfile changes, a different cache is used. |
 | `name: Install dependencies` | Labels the dependency installation step. |
@@ -45,6 +45,8 @@ The workflow is defined in [`.github/workflows/ci.yml`](../.github/workflows/ci.
 | `run: npm run build` | Compiles TypeScript and asks Vite to create production frontend assets. This verifies that the app can build; it does not deploy those assets. |
 
 Steps run in order. If dependency installation, type checking, tests, or the production build fails, later steps in the job do not run and the `install` status check fails.
+
+The official [`actions/checkout` releases](https://github.com/actions/checkout/releases) currently list v7.0.1 as latest, and [`actions/setup-node` releases](https://github.com/actions/setup-node/releases) list v7.2.0 as latest. The workflow uses their `@v7` major tags. Both releases declare the Node.js 24 action runtime. That runtime runs the action's JavaScript; it does not choose the Node version for the app commands. `node-version: 24` separately selects the project toolchain.
 
 ## Protect main ruleset
 
@@ -59,7 +61,11 @@ PR #2 (`test/ci-protection-verification` to `main`) was used to verify the requi
 - **Failure:** [GitHub Actions run 52118868628](https://github.com/isidorapopovic/beer-game-ai/actions/runs/52118868628) failed at **Type check** because a string was assigned to a number. GitHub showed the required `install` check as failed and the pull request merge state as **BLOCKED**.
 - **Pass after removing the error:** [GitHub Actions run 52118964951](https://github.com/isidorapopovic/beer-game-ai/actions/runs/52118964951) passed type checking and automated tests. GitHub showed `install` as successful and the pull request merge state as **CLEAN**.
 
-These runs verified that the required status check blocks merging when it fails and that the block clears when the current commit passes. The runs occurred before the production build step was added to CI, so they do not verify that new step. The production build was run locally and passed; a later pull request run is needed to confirm it in GitHub Actions.
+These runs verified that the required status check blocks merging when it fails and that the block clears when the current commit passes. They predate the production build step; the later PR #1 run below verifies the updated workflow including that step.
+
+## Production build verification
+
+After the production build step was added, [GitHub Actions run 52119983461](https://github.com/isidorapopovic/beer-game-ai/actions/runs/52119983461) completed successfully on PR #1. The run shows the `install` job passing dependency installation, type checking, automated tests, and **Build production assets**. This confirms the updated workflow, including `npm run build`, passed in GitHub Actions.
 
 ## Run the checks locally
 
@@ -90,6 +96,8 @@ The CI workflow does not reference GitHub Actions secrets or load `.env`. Its au
 ## Known limitations and dependency advisories
 
 - CI verifies code but does not deploy, publish releases, or run live Gemini checks or browser automation.
-- The workflow triggers only on pull requests targeting `main`; there is no push or scheduled trigger.
-- The final local `npm ci` verification reported two dependency advisories: one moderate and one critical. A separate `npm audit --json` attempt could not reach the npm registry, so detailed advisory records and available fixes could not be checked. Review with `npm audit` when registry access is available.
-- GitHub Actions logs for `actions/checkout@v4` and `actions/setup-node@v4` showed a Node.js 20 deprecation warning; the runner forced those actions to Node.js 24. CI still passed, but the action versions should be reviewed for updates.
+- A registry-connected `npm audit --json` on 2026-12-27 found two advisories in development dependencies:
+  - **Moderate — `semver@6.3.1` ReDoS** (`GHSA-rfgr-cjwv-66j6`). The dependency path is `@vitejs/plugin-react` → `@babel/core` / `@babel/helper-compilation-targets` → `semver`. The advisory concerns CPU use when crafted, long version-range strings are passed to range-parsing APIs. The project does not directly import `semver`; this is build tooling, so the likely exposure is local development or builds if untrusted ranges reach the parser. The advisory lists `semver@6.3.2` as fixed for the 6.x line. The declared transitive range allows that version, but the lockfile currently pins 6.3.1.
+  - **Critical — `vite@7.3.7` network-exposed dev-server RCE** (`GHSA-p4f5-76q4-ffq7`). Vite is a direct development dependency and is used by `npm run dev`, `npm run build`, and local smoke tooling. The advisory says an attacker must be able to reach a Vite dev server that has explicitly been exposed to the network. This repository's Vite config does not set `server.host`; the Vite smoke server binds to `127.0.0.1`. Avoid exposing the dev server until patched. The advisory lists `vite@7.3.8` as fixed for the 7.x line. `package.json` permits that patch, but the lockfile currently pins 7.3.7.
+- The same install reported that `esbuild@0.28.2` has an unapproved `postinstall` script (`node install.js`) under npm's `allowScripts` policy. npm skips unapproved dependency install scripts by default. The installed esbuild executable ran successfully and reported version 0.28.2, but this check does not establish that skipping the script is safe in every clean environment. Review and explicitly approve only after checking the package's script and clean-install behavior. No approval policy or dependencies have been changed as part of this CI work.
+- The workflow now references `actions/checkout@v7` and `actions/setup-node@v7`, which use the Node.js 24 action runtime. The latest recorded run, [52119983461](https://github.com/isidorapopovic/beer-game-ai/actions/runs/52119983461), predates these local action-version edits. A new GitHub Actions run is needed to verify the updated action references and confirm whether the earlier Node.js 20 deprecation warning is gone.
