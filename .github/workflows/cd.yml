@@ -1,0 +1,76 @@
+name: Continuous Delivery
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build production assets
+        run: npm run build
+
+      - name: Verify production build output
+        run: |
+          test -s dist/index.html
+          test -d dist/assets
+          test -n "$(find dist/assets -type f -print -quit)"
+
+      - name: Upload frontend artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: frontend-${{ github.sha }}
+          path: |
+            dist/index.html
+            dist/assets/**
+            !dist/assets/**/*.env
+            !dist/assets/**/.env*
+            !dist/assets/**/*.log
+            !dist/assets/**/*credential*
+            !dist/assets/**/logs/**
+            !dist/assets/**/*.map
+          if-no-files-found: error
+          retention-days: 7
+          include-hidden-files: false
+
+      - name: Package backend runtime
+        run: |
+          runtime_dir="$RUNNER_TEMP/beer-game-ai-backend-$GITHUB_SHA"
+          mkdir -p "$runtime_dir/server" "$runtime_dir/src/agent" "$runtime_dir/src/game"
+          cp server/secureApp.mjs server/index.mjs server/gemini.mjs server/workflows.mjs \
+            server/aiPolicy.mjs server/aiUsageLedger.mjs server/aiToolCallLog.mjs \
+            server/coachContexts.mjs server/securityLog.mjs "$runtime_dir/server/"
+          cp src/agent/aiLimits.ts src/agent/participantContext.ts src/agent/taskInput.ts \
+            src/agent/agentEvents.ts src/agent/boundedAgent.ts src/agent/decisionCoach.ts \
+            src/agent/candidateOrderSimulation.ts src/agent/gameAnalyst.ts \
+            src/agent/scenarioGenerator.ts "$runtime_dir/src/agent/"
+          cp src/game/gameEngine.ts src/game/gameConfig.ts "$runtime_dir/src/game/"
+          printf '{"type":"module"}\n' > "$runtime_dir/package.json"
+
+      - name: Upload backend runtime artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: backend-${{ github.sha }}
+          path: ${{ runner.temp }}/beer-game-ai-backend-${{ github.sha }}/
+          if-no-files-found: error
+          retention-days: 7
+          include-hidden-files: false
