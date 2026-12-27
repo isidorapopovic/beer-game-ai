@@ -50,7 +50,7 @@ The official [`actions/checkout` releases](https://github.com/actions/checkout/r
 
 ## Protect main ruleset
 
-The repository ruleset named **Protect main** was verified during the PR #2 protection test. At that time it applied to the default branch, required pull requests, and required the strict status check **`install`** (the CI job identifier above). It also prevented branch deletion and non-fast-forward updates and required zero approving reviews. The rule was not re-read from GitHub during this final review, so confirm its current state in repository settings before relying on it for a release.
+The active repository ruleset named **Protect main** was re-read during this final review. It applies to the default branch, requires pull requests, and strictly requires the status check **`install`** (the CI job identifier above). It also prevents branch deletion and non-fast-forward updates and requires zero approving reviews. GitHub reports that the current user cannot bypass this ruleset.
 
 When `install` fails, GitHub blocks merging. Once the check succeeds for the current pull request commit, the failed-check block clears, subject to any other repository merge requirements.
 
@@ -267,7 +267,7 @@ The CI workflow does not reference GitHub Actions secrets or load `.env`. Its au
 
 | Item | Evidence and scope |
 | --- | --- |
-| Required `install` check blocks on failure and passes after correction | PR #2 failure [run 52118868628](https://github.com/isidorapopovic/beer-game-ai/actions/runs/52118868628) and pass [run 52118964951](https://github.com/isidorapopovic/beer-game-ai/actions/runs/52118964951). The temporary PR was closed without merging. The ruleset was verified at that time; it was not re-read from GitHub during this final local review. |
+| Required `install` check blocks on failure and passes after correction | PR #2 failure [run 52118868628](https://github.com/isidorapopovic/beer-game-ai/actions/runs/52118868628) and pass [run 52118964951](https://github.com/isidorapopovic/beer-game-ai/actions/runs/52118964951). The temporary PR was closed without merging. The active `Protect main` ruleset was also re-read during this final review and currently requires strict `install` success. |
 | CI commands including production build | [PR #1 run 52129642209](https://github.com/isidorapopovic/beer-game-ai/actions/runs/52129642209) passed the `install` job for the then-current workflow. |
 | Artifact build, contents, SHA names, and seven-day retention | [CD run 52135156846](https://github.com/isidorapopovic/beer-game-ai/actions/runs/52135156846) and the downloaded artifact inspection above, for merge commit `1bc817d28661e8ed882ae401db755e37f4b2eea0`. This predates the Render deployment and public smoke-check steps. |
 | Current local CI and package checks | In this final review, `npm ci`, `npm run typecheck`, `npm test` (501 passed, 0 failed), and `npm run build` succeeded. I reconstructed the selected delivery files in a temporary directory (21 backend files and 3 frontend files), started that package, and got HTTP 200 HTML plus `configured: true` from `/api/agent/status` using a dummy key. No Gemini call was made; the temporary directory was removed. |
