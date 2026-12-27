@@ -42,6 +42,8 @@ The following checks were run locally on Node.js `v24.21.0` and npm `11.19.0` af
 | `npm run build` | Passed with Vite `7.3.8`; generated `dist/index.html`, one CSS asset, and one JavaScript asset. |
 | `git diff --check` | Passed. |
 
+The pull request's required GitHub Actions `install` status check also passed. [CI run 52139710171](https://github.com/isidorapopovic/beer-game-ai/actions/runs/52139710171) completed successfully on the dependency-remediation commit. The run used the existing CI workflow and passed dependency installation, type checking, automated tests, and the production build.
+
 The CI workflow still uses Node.js 24, `npm ci`, type checking, tests, and the production build. The CD workflow still uses Node.js 24, `npm ci`, the production build, output validation, and artifact packaging. The build generated the expected `dist/index.html` and `dist/assets/` files. Backend packaging files and runtime requirements did not change because only two development dependency resolutions changed.
 
 ## esbuild install-script warning
@@ -55,6 +57,6 @@ The esbuild maintainer describes the script as checking the platform binary and 
 - The two findings no longer appear in `npm audit` for the updated lockfile. This does not guarantee that future package releases or newly published advisories will be vulnerability-free; continue running the audit in dependency review.
 - The esbuild install-script warning remains. Keep it blocked unless a clean install or build demonstrates a need to approve it; do not enable all dependency install scripts broadly.
 - Keep the Vite development server restricted to localhost. Public production traffic should use the built frontend and the production Node server.
-- The local checks passed. GitHub Actions must still pass the required `install` status check on the pull request before integration.
+- Local checks and the required GitHub Actions `install` status check passed for the reviewed PR commit. The check must remain green on the latest commit before integration.
 
 This remediation changes no declared dependency ranges and introduces no intentional major-version changes. The lockfile update is limited to the two advisory fixes.
