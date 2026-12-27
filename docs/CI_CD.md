@@ -65,7 +65,7 @@ These runs verified that the required status check blocks merging when it fails 
 
 ## Production build verification
 
-After the production build step and Node.js 24 action updates, [GitHub Actions run 52124475533](https://github.com/isidorapopovic/beer-game-ai/actions/runs/52124475533) completed successfully on PR #1. The run shows the `install` job passing dependency installation, type checking, automated tests, and **Build production assets**.
+After the production build step, Node.js 24 action updates, and addition of the CD workflow, [GitHub Actions run 52129642209](https://github.com/isidorapopovic/beer-game-ai/actions/runs/52129642209) completed successfully on PR #1. For commit `7aebecf645d4a363949a32af93b1e62f0981a50f`, the run shows the `install` job passing dependency installation, type checking, automated tests, and **Build production assets**. This is a CI pull request run, not a CD artifact-upload run.
 
 ## Run the checks locally
 
@@ -113,15 +113,60 @@ The backend package is staged in the runner's temporary directory from an explic
 
 The frontend upload paths share `dist/` as their common root, so its expected archive layout is `index.html` plus `assets/` at the top level. The backend archive is expected to contain `server/`, `src/`, and `package.json` at its top level. To reconstruct an application after downloading matching SHA artifacts, make an application directory, create `dist/`, and extract the frontend archive contents there. Extract the backend archive at the application root, so `dist/`, `server/`, `src/`, and `package.json` are siblings. Run `node server/secureApp.mjs` with Node.js 24 and provide `GEMINI_API_KEY` through the runtime environment if AI requests are needed. The server currently binds to `127.0.0.1:3001`; a hosting setup will need to account for that. The workflow does not configure a host, publish an image, or deploy either artifact. See the official [upload-artifact path documentation](https://github.com/actions/upload-artifact#upload-using-multiple-paths-and-exclusions) for how paths are laid out in the downloaded archive.
 
-### GitHub Actions artifact verification status
+### GitHub Actions artifact verification
 
-As checked on 2026-12-27, GitHub has not run the Continuous Delivery workflow. PR #1, [`ci: add GitHub Actions CI workflow`](https://github.com/isidorapopovic/beer-game-ai/pull/1), is still open and unmerged. GitHub lists only the CI workflow as active, and no CD run or uploaded artifacts are available. Therefore there is no verified CD run link, triggering commit SHA, actual artifact name, or actual uploaded archive contents to report yet. The names shown in the table above are workflow configuration patterns, not names observed from a completed run. The seven-day retention period is configured in YAML but has not been observed on an uploaded artifact.
+The CD workflow ran after PR #1 was merged to `main`. [Successful Continuous Delivery run 52135156846](https://github.com/isidorapopovic/beer-game-ai/actions/runs/52135156846) was triggered by a `push` to `main` at merge commit `1bc817d28661e8ed882ae401db755e37f4b2eea0`. Checkout, Node.js setup, `npm ci`, production build, build-output validation, frontend upload, backend packaging, and backend upload all succeeded.
 
-The latest available run, [CI run 52124475533](https://github.com/isidorapopovic/beer-game-ai/actions/runs/52124475533), is a pull request CI run for commit `cf9128ec1ec96c90bd2493f71085271a748d106b`. It is not evidence that artifact upload succeeded. The CD workflow's `push` to `main` trigger means its first expected run is after a commit is pushed to `main`, such as when the CD pull request is merged.
+GitHub reported these actual artifact names and retention dates:
+
+| Artifact | Actual name | Uploaded | Expires | Retention |
+| --- | --- | --- | --- | --- |
+| Frontend | `frontend-1bc817d28661e8ed882ae401db755e37f4b2eea0` | 2026-12-27 16:08:32 UTC | 2027-01-03 16:08:31 UTC | 7 days |
+| Backend | `backend-1bc817d28661e8ed882ae401db755e37f4b2eea0` | 2026-12-27 16:08:32 UTC | 2027-01-03 16:08:32 UTC | 7 days |
+
+Both artifacts include the same full merge commit SHA. The downloaded frontend artifact contained exactly:
+
+```text
+index.html
+assets/index-BcOvqyTq.css
+assets/index-C7OevIO7.js
+```
+
+The downloaded backend artifact contained exactly:
+
+```text
+package.json
+server/aiPolicy.mjs
+server/aiToolCallLog.mjs
+server/aiUsageLedger.mjs
+server/coachContexts.mjs
+server/gemini.mjs
+server/index.mjs
+server/secureApp.mjs
+server/securityLog.mjs
+server/workflows.mjs
+src/agent/agentEvents.ts
+src/agent/aiLimits.ts
+src/agent/boundedAgent.ts
+src/agent/candidateOrderSimulation.ts
+src/agent/decisionCoach.ts
+src/agent/gameAnalyst.ts
+src/agent/participantContext.ts
+src/agent/scenarioGenerator.ts
+src/agent/taskInput.ts
+src/game/gameConfig.ts
+src/game/gameEngine.ts
+```
+
+Inspection found no environment files, logs, credential/secret/token-named files, or source maps. A scan of all 24 downloaded files found no credential-shaped values. The backend package has no third-party runtime dependencies; its `package.json` declares ESM module mode.
+
+The artifacts were downloaded and reconstructed without supplementing them from the repository: frontend files were extracted under `dist/`, and the backend archive was extracted at the app root. On Node.js `v24.21.0`, the packaged server started with `GEMINI_API_KEY` unset. `GET /api/agent/status` returned HTTP 200 with `configured: false`, and `GET /` returned HTTP 200 with HTML. No Gemini request was made. The temporary download and reconstruction directory was removed after the smoke test.
+
+The actual downloaded file lists matched the earlier local packaging simulation: three frontend files and 21 backend files. The download-and-reconstruction check additionally verified the GitHub artifact archive layout and that the application starts from the uploaded contents alone.
 
 ### Inspect and download artifacts
 
-After a successful CD run exists:
+To download the verified artifacts (they are retained for seven days):
 
 1. Open the repository on GitHub and select **Actions**.
 2. Select the **Continuous Delivery** workflow, then open the run for the push to `main` you want.
@@ -130,7 +175,7 @@ After a successful CD run exists:
 
 ### Local build and packaging verification
 
-On 2026-12-27, `npm ci` completed locally with Node.js `v24.21.0` and npm `11.19.0`, then `npm run build` passed. The install reported the two dependency advisories and the unapproved `esbuild` install script described below. Vite generated `dist/index.html`, one JavaScript asset, and one CSS asset. A local packaging simulation using the workflow's file selections produced three frontend files and 21 backend files. The selected backend modules had no missing relative imports. With no Gemini key set, the reconstructed backend started and returned HTTP 200 from `/api/agent/status` with `configured: false`; the frontend root also returned HTTP 200. The local packages contained no environment files, logs, or credential-named files, and the temporary directory was removed. These results verify local build and package behavior only; they do not verify GitHub's upload action or actual downloaded artifacts.
+On 2026-12-27, `npm ci` completed locally with Node.js `v24.21.0` and npm `11.19.0`, then `npm run build` passed. The install reported the two dependency advisories and the unapproved `esbuild` install script described below. Vite generated `dist/index.html`, one JavaScript asset, and one CSS asset. A local packaging simulation using the workflow's file selections produced three frontend files and 21 backend files. The selected backend modules had no missing relative imports. The uploaded artifacts were later downloaded and verified separately above. The install advisories remain unresolved.
 
 ### Delivery versus deployment
 
@@ -142,9 +187,9 @@ The CI workflow does not reference GitHub Actions secrets or load `.env`. Its au
 
 ## Known limitations and dependency advisories
 
-- CI verifies code, and CD is configured to package build outputs; neither workflow deploys or publishes a release. Actual CD artifact upload remains unverified until a successful push-to-`main` run. Live Gemini checks and browser automation are not part of CI.
+- CI verifies code, and CD builds and uploads downloadable artifacts; neither workflow deploys or publishes a release. Live Gemini checks and browser automation are not part of CI.
 - A registry-connected `npm audit --json` on 2026-12-27 found two advisories in development dependencies:
   - **Moderate — `semver@6.3.1` ReDoS** (`GHSA-rfgr-cjwv-66j6`). The dependency path is `@vitejs/plugin-react` → `@babel/core` / `@babel/helper-compilation-targets` → `semver`. The advisory concerns CPU use when crafted, long version-range strings are passed to range-parsing APIs. The project does not directly import `semver`; this is build tooling, so the likely exposure is local development or builds if untrusted ranges reach the parser. The advisory lists `semver@6.3.2` as fixed for the 6.x line. The declared transitive range allows that version, but the lockfile currently pins 6.3.1.
   - **Critical — `vite@7.3.7` network-exposed dev-server RCE** (`GHSA-p4f5-76q4-ffq7`). Vite is a direct development dependency and is used by `npm run dev`, `npm run build`, and local smoke tooling. The advisory says an attacker must be able to reach a Vite dev server that has explicitly been exposed to the network. This repository's Vite config does not set `server.host`; the Vite smoke server binds to `127.0.0.1`. Avoid exposing the dev server until patched. The advisory lists `vite@7.3.8` as fixed for the 7.x line. `package.json` permits that patch, but the lockfile currently pins 7.3.7.
 - The same install reported that `esbuild@0.28.2` has an unapproved `postinstall` script (`node install.js`) under npm's `allowScripts` policy. npm skips unapproved dependency install scripts by default. The installed esbuild executable ran successfully and reported version 0.28.2, but this check does not establish that skipping the script is safe in every clean environment. Review and explicitly approve only after checking the package's script and clean-install behavior. No approval policy or dependencies have been changed as part of this CI work.
-- The workflow references `actions/checkout@v7` and `actions/setup-node@v7`, which use the Node.js 24 action runtime. [Run 52124475533](https://github.com/isidorapopovic/beer-game-ai/actions/runs/52124475533) passed with these action versions. Earlier runs on v4 reported a Node.js 20 deprecation warning.
+- The workflow references `actions/checkout@v7` and `actions/setup-node@v7`, which use the Node.js 24 action runtime. [Run 52129642209](https://github.com/isidorapopovic/beer-game-ai/actions/runs/52129642209) passed with these action versions. Earlier runs on v4 reported a Node.js 20 deprecation warning.
