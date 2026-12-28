@@ -28,3 +28,16 @@ test('E03 production transport enforces headers, serves real assets and isolates
   const denied = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: 'https://attacker.invalid' }, body: JSON.stringify(value) });
   assert.equal(denied.status, 403); assert.equal(fake.requests.length, 4);
 });
+
+test('E04 production API allows its configured HTTPS origin and rejects other origins', async t => {
+  const env = { ...testEnvironment(t), NODE_ENV: 'production', PUBLIC_ORIGIN: 'https://game.example' };
+  const server = createAgentServer({ env });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const url = `http://127.0.0.1:${server.address().port}/api/agent/coach-context`;
+  const body = JSON.stringify({ state: createGameState() });
+  const allowed = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: env.PUBLIC_ORIGIN }, body });
+  assert.equal(allowed.status, 201);
+  const denied = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: 'https://attacker.invalid' }, body });
+  assert.equal(denied.status, 403);
+});

@@ -11,10 +11,21 @@ import { createSecurityLog } from './securityLog.mjs';
 
 export function createAgentServer({ env = process.env, fetchImpl = fetch, now = Date.now, onSecurityEvent, requestTimeoutMs } = {}) {
   let policy; let configurationError; let ledger;
+  const publicOrigin = env.PUBLIC_ORIGIN?.trim();
   const logger = createToolCallLogger({ config: readLogConfig(env), now });
   const contexts = createCoachContexts({ now });
   const emitSecurity = createSecurityLog({ env, now, onEvent: onSecurityEvent });
   try {
+    if (env.NODE_ENV === 'production' && !publicOrigin) {
+      throw new AiPolicyError('CONFIGURATION', 'Set PUBLIC_ORIGIN to the HTTPS origin that serves this application.');
+    }
+    if (publicOrigin) {
+      let parsedOrigin;
+      try { parsedOrigin = new URL(publicOrigin); } catch { /* Report one safe configuration message below. */ }
+      if (!parsedOrigin || parsedOrigin.origin !== publicOrigin || (env.NODE_ENV === 'production' && parsedOrigin.protocol !== 'https:')) {
+        throw new AiPolicyError('CONFIGURATION', 'PUBLIC_ORIGIN must be an origin only and use HTTPS in production.');
+      }
+    }
     policy = readAiPolicy(env);
     if (!env.GEMINI_API_KEY?.trim()) throw new AiPolicyError('CONFIGURATION', 'Gemini is not configured. Set GEMINI_API_KEY on the server, then restart it.');
     ledger = createUsageLedger({ policy, now });
@@ -40,7 +51,10 @@ export function createAgentServer({ env = process.env, fetchImpl = fetch, now = 
       const safe = error instanceof AiPolicyError ? error : new AiPolicyError('AI_UNAVAILABLE', 'The AI workflow could not be completed safely.', 502);
       send(safe.status, { error: safe.message, code: safe.code }, safe.retryAfter ? { 'Retry-After': String(safe.retryAfter) } : {});
     };
-    if (req.headers.origin && !/^http:\/\/(localhost|127\.0\.0\.1):\d+$/.test(req.headers.origin)) return send(403, { error: 'Origin not allowed.', code: 'ORIGIN_DENIED' });
+    if (req.headers.origin && req.headers.origin !== publicOrigin
+      && !(env.NODE_ENV !== 'production' && /^http:\/\/(localhost|127\.0\.0\.1):\d+$/.test(req.headers.origin))) {
+      return send(403, { error: 'Origin not allowed.', code: 'ORIGIN_DENIED' });
+    }
     if (req.url === '/api/agent/status' && req.method === 'GET') return send(200, {
       provider: 'gemini', configured: !configurationError, model: policy?.model,
       dailyAllowanceUsd: policy?.dailyBudgetUsd, reconciliationVerified: policy?.reconcileVerified,
