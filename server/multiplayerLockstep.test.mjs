@@ -148,7 +148,7 @@ test('lockstep turn barrier waits for all 4 roles before ticking and advancing r
 
 test('concurrent same-millisecond HTTP submissions advance round exactly once and reject duplicate role', async (t) => {
   const dbPath = createTempDbPath(t);
-  const server = createAgentServer({ env: { GAME_DB_PATH: dbPath } });
+  const server = createAgentServer({ env: { GAME_DB_PATH: dbPath, ANALYTICS_LANDING_DIR: join(dbPath, '..', 'lakehouse') } });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${server.address().port}`;
 
@@ -235,7 +235,7 @@ test('async AI scheduler does not block HTTP requests and chains next-round AI m
     };
   };
 
-  const server = createAgentServer({ env: { GAME_DB_PATH: dbPath }, aiOrderDecider });
+  const server = createAgentServer({ env: { GAME_DB_PATH: dbPath, ANALYTICS_LANDING_DIR: join(dbPath, '..', 'lakehouse') }, aiOrderDecider });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${server.address().port}`;
 

@@ -44,7 +44,8 @@ async function pollUntil(fn, { timeoutMs = 3_000, intervalMs = 15 } = {}) {
 
 test('strict role-scoped projection prevents mid-game leakage and unlocks full visibility on completion', async (t) => {
   const dbPath = createTempDbPath(t);
-  const server = createAgentServer({ env: { GAME_DB_PATH: dbPath } });
+  const landingDir = join(dbPath, '..', 'lakehouse');
+  const server = createAgentServer({ env: { GAME_DB_PATH: dbPath, ANALYTICS_LANDING_DIR: landingDir } });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${server.address().port}`;
 
@@ -195,7 +196,7 @@ test('SSE broadcasts live room events without leaking secret orders mid-game', a
     await new Promise((r) => setTimeout(r, 120));
     return { orderQuantity: 29, aiTrace: { policy: 'delayed_test_ai' } };
   };
-  const server = createAgentServer({ env: { GAME_DB_PATH: dbPath }, aiOrderDecider });
+  const server = createAgentServer({ env: { GAME_DB_PATH: dbPath, ANALYTICS_LANDING_DIR: join(dbPath, '..', 'lakehouse') }, aiOrderDecider });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${server.address().port}`;
   const abort = new AbortController();
@@ -303,7 +304,8 @@ test('SSE broadcasts live room events without leaking secret orders mid-game', a
 
 test('reconnect hydration via player token restores exact round state and personal history', async (t) => {
   const dbPath = createTempDbPath(t);
-  const server = createAgentServer({ env: { GAME_DB_PATH: dbPath } });
+  const landingDir = join(dbPath, '..', 'lakehouse');
+  const server = createAgentServer({ env: { GAME_DB_PATH: dbPath, ANALYTICS_LANDING_DIR: landingDir } });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${server.address().port}`;
 

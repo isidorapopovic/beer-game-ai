@@ -10,6 +10,10 @@ import { createCoachContexts } from './coachContexts.mjs';
 import { createSecurityLog } from './securityLog.mjs';
 import { createSqliteDatabase } from './db/sqliteAdapter.mjs';
 import { createGameRepository } from './db/gameRepository.mjs';
+import {
+  DEFAULT_LANDING_DIR,
+  createSessionExporter,
+} from './analytics/sessionExporter.mjs';
 import { createAiTurnScheduler } from './multiplayer/aiTurnScheduler.mjs';
 import {
   broadcastMoveEvents,
@@ -17,7 +21,7 @@ import {
 } from './multiplayer/roomEventBroker.mjs';
 import { handleGameRoute } from './gameRoutes.mjs';
 
-export function createAgentServer({ env = process.env, fetchImpl = fetch, now = Date.now, onSecurityEvent, requestTimeoutMs, gameRepository, aiOrderDecider } = {}) {
+export function createAgentServer({ env = process.env, fetchImpl = fetch, now = Date.now, onSecurityEvent, requestTimeoutMs, gameRepository, aiOrderDecider, onGameCompleted } = {}) {
   let policy; let configurationError; let ledger;
   let ownedDb; let resolvedRepository = gameRepository;
   let aiScheduler;
@@ -25,7 +29,21 @@ export function createAgentServer({ env = process.env, fetchImpl = fetch, now = 
   const getRepository = () => {
     if (!resolvedRepository) {
       ownedDb = createSqliteDatabase(env.GAME_DB_PATH?.trim() || '.local/beer-game.sqlite');
-      resolvedRepository = createGameRepository(ownedDb, { now: () => new Date(now()).toISOString() });
+      const completionHook = onGameCompleted ?? (
+        env.ANALYTICS_EXPORT_ENABLED === 'false'
+          ? undefined
+          : (() => {
+              const exporter = createSessionExporter({
+                outputDir: env.ANALYTICS_LANDING_DIR?.trim() || DEFAULT_LANDING_DIR,
+                now: () => new Date(now()).toISOString(),
+              });
+              return (gameId, repo) => exporter.exportSession(repo, gameId);
+            })()
+      );
+      resolvedRepository = createGameRepository(ownedDb, {
+        now: () => new Date(now()).toISOString(),
+        onGameCompleted: completionHook,
+      });
     }
     return resolvedRepository;
   };

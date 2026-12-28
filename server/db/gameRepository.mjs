@@ -277,7 +277,7 @@ function sortByRole(rows) {
   return rows.slice().sort((first, second) => (ROLE_ORDER.get(first.role) ?? 0) - (ROLE_ORDER.get(second.role) ?? 0));
 }
 
-export function createGameRepository(db, { now = () => new Date().toISOString() } = {}) {
+export function createGameRepository(db, { now = () => new Date().toISOString(), onGameCompleted } = {}) {
   runMigrations(db);
   const forUpdateClause = db.forUpdateClause ?? '';
 
@@ -445,7 +445,19 @@ export function createGameRepository(db, { now = () => new Date().toISOString() 
       .map(mapRoundStateRow);
   }
 
-  return {
+  let repository;
+
+  function notifyIfCompleted(game) {
+    if (game?.status === 'completed' && typeof onGameCompleted === 'function') {
+      try {
+        onGameCompleted(game.id, repository);
+      } catch {
+        // Post-game analytics export failures must never break committed gameplay.
+      }
+    }
+  }
+
+  repository = {
     createSinglePlayerGame({ demandSequence, rules, sessionId = null, displayLabel = null } = {}) {
       const validatedRules = validateSimulationRules(rules ?? DEFAULT_SIMULATION_RULES);
       const validatedDemand = validateDemandSequence(demandSequence ?? [...CUSTOMER_DEMAND]);
@@ -843,7 +855,7 @@ export function createGameRepository(db, { now = () => new Date().toISOString() 
 
       const timestamp = now();
 
-      return db.transaction((tx) => {
+      const result = db.transaction((tx) => {
         const gameId = resolveGameId(tx, gameIdOrCode);
         const game = loadGameForUpdate(tx, gameId);
 
@@ -921,6 +933,9 @@ export function createGameRepository(db, { now = () => new Date().toISOString() 
           stepOutput,
         };
       });
+
+      notifyIfCompleted(result.game);
+      return result;
     },
 
     getPendingAiRolesForRound(gameId, roundNumber) {
@@ -1004,7 +1019,7 @@ export function createGameRepository(db, { now = () => new Date().toISOString() 
 
       const timestamp = now();
 
-      return db.transaction((tx) => {
+      const result = db.transaction((tx) => {
         const game = loadGameForUpdate(tx, gameId);
         if (roundNumber > game.totalRounds || roundNumber > game.currentRound) {
           throw new InvalidTurnError(
@@ -1076,6 +1091,9 @@ export function createGameRepository(db, { now = () => new Date().toISOString() 
           stepOutput,
         };
       });
+
+      notifyIfCompleted(result.game);
+      return result;
     },
 
     getGameSnapshot(gameId) {
@@ -1143,5 +1161,13 @@ export function createGameRepository(db, { now = () => new Date().toISOString() 
         currentRoundState,
       };
     },
+
+    listCompletedGameIds() {
+      return db
+        .all("SELECT id FROM games WHERE status = 'completed' ORDER BY updated_at ASC")
+        .map((row) => row.id);
+    },
   };
+
+  return repository;
 }

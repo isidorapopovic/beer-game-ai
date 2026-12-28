@@ -2,6 +2,7 @@ node_modules/
 dist/
 coverage/
 .local/
+.local/lakehouse/
 .vite/
 *.tsbuildinfo
 vite.config.js
