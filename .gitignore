@@ -3,6 +3,9 @@ dist/
 coverage/
 .local/
 .local/lakehouse/
+analytics/.venv/
+**/__pycache__/
+*.py[cod]
 .vite/
 *.tsbuildinfo
 vite.config.js
