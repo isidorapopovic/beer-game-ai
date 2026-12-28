@@ -49,6 +49,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     host,
     port,
     aiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+  if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error('PORT must be an integer from 1 to 65535.');
+  server.listen(port, '0.0.0.0', () => console.log(JSON.stringify({
+    event: 'server_started', host: '0.0.0.0', port, aiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
   })));
   const shutdown = signal => {
     console.info(JSON.stringify({ event: 'server_shutdown_requested', signal }));
