@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "typecheck": "tsc -b --pretty false",
-    "test": "node --test src/game/gameEngine.test.mjs src/aiHint/aiHintFlow.test.mjs src/agent/boundedAgent.test.mjs src/agent/decisionCoach.test.mjs src/agent/candidateOrderSimulation.test.mjs src/agent/gameAnalyst.test.mjs src/agent/scenarioGenerator.test.mjs server/*.test.mjs",
+    "test": "node --test src/game/gameEngine.test.mjs src/game/simulationStep.test.mjs src/aiHint/aiHintFlow.test.mjs src/agent/boundedAgent.test.mjs src/agent/decisionCoach.test.mjs src/agent/candidateOrderSimulation.test.mjs src/agent/gameAnalyst.test.mjs src/agent/scenarioGenerator.test.mjs server/*.test.mjs",
     "preview": "vite preview",
     "serve": "node --env-file-if-exists=.env server/secureApp.mjs",
     "agent:dev": "node --env-file-if-exists=.env server/index.mjs",
