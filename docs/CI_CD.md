@@ -160,7 +160,7 @@ src/game/gameEngine.ts
 
 Inspection found no environment files, logs, credential/secret/token-named files, or source maps. A scan of all 24 downloaded files found no credential-shaped values. The backend package has no third-party runtime dependencies; its `package.json` declares ESM module mode.
 
-The artifacts were downloaded and reconstructed without supplementing them from the repository: frontend files were extracted under `dist/`, and the backend archive was extracted at the app root. On Node.js `v24.21.0`, the packaged server started with `GEMINI_API_KEY` unset. `GET /api/agent/status` returned HTTP 200 with `configured: false`, and `GET /` returned HTTP 200 with HTML. No Gemini request was made. The temporary download and reconstruction directory was removed after the smoke test.
+The artifacts were downloaded and reconstructed without supplementing them from the repository: frontend files were extracted under `dist/`, and the backend archive was extracted at the app root. A fresh re-download and inspection on 2026-12-27 again found exactly three frontend files and 21 backend files, with no excluded-looking filenames or credential-shaped values. The packaged server started with `GEMINI_API_KEY` unset. `GET /api/agent/status` returned HTTP 200 with `configured: false`, and `GET /` returned HTTP 200 with HTML. No Gemini request was made. The temporary download and reconstruction directory was removed after the smoke test.
 
 The actual downloaded file lists matched the earlier local packaging simulation: three frontend files and 21 backend files. The download-and-reconstruction check additionally verified the GitHub artifact archive layout and that the application starts from the uploaded contents alone.
 
