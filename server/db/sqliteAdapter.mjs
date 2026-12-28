@@ -35,14 +35,43 @@ function toPlainRow(row) {
   return row ? { ...row } : null;
 }
 
-export function createSqliteDatabase(filePath = '.local/beer-game.sqlite') {
-  const isMemory = filePath === ':memory:';
-  const targetPath = isMemory ? ':memory:' : resolve(filePath);
+export const DEFAULT_GAME_DB_PATH = '.local/beer-game.sqlite';
+
+export function resolveDatabasePath(filePath = DEFAULT_GAME_DB_PATH) {
+  const trimmed = typeof filePath === 'string' ? filePath.trim() : '';
+  if (!trimmed) {
+    return resolve(DEFAULT_GAME_DB_PATH);
+  }
+  if (trimmed === ':memory:') {
+    return ':memory:';
+  }
+  return resolve(trimmed);
+}
+
+export function createSqliteDatabase(filePath = DEFAULT_GAME_DB_PATH) {
+  const targetPath = resolveDatabasePath(filePath);
+  const isMemory = targetPath === ':memory:';
   if (!isMemory) {
-    mkdirSync(dirname(targetPath), { recursive: true });
+    const parentDir = dirname(targetPath);
+    try {
+      mkdirSync(parentDir, { recursive: true });
+    } catch (error) {
+      throw new Error(
+        `Failed to create SQLite parent directory "${parentDir}" for GAME_DB_PATH "${targetPath}": ${error.message}`,
+        { cause: error },
+      );
+    }
   }
 
-  const db = new DatabaseSync(targetPath);
+  let db;
+  try {
+    db = new DatabaseSync(targetPath);
+  } catch (error) {
+    throw new Error(
+      `Failed to open SQLite database at "${targetPath}". Ensure the directory exists and is writable: ${error.message}`,
+      { cause: error },
+    );
+  }
   db.exec('PRAGMA foreign_keys = ON;');
   db.exec('PRAGMA busy_timeout = 5000;');
   if (!isMemory) {

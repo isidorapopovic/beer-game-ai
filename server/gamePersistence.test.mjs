@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { createSqliteDatabase } from './db/sqliteAdapter.mjs';
+import { DEFAULT_GAME_DB_PATH, createSqliteDatabase, resolveDatabasePath } from './db/sqliteAdapter.mjs';
 import { runMigrations } from './db/migrator.mjs';
 import {
   DuplicateMoveError,
@@ -284,5 +284,33 @@ test('HTTP /api/games routes persist turns without GEMINI_API_KEY and return 409
   } finally {
     server.closeAllConnections();
     await new Promise((resolveClose) => server.close(resolveClose));
+  }
+});
+
+test('resolveDatabasePath handles defaults, memory, and nested mounted volume paths', (t) => {
+  assert.equal(resolveDatabasePath(undefined), resolve(DEFAULT_GAME_DB_PATH));
+  assert.equal(resolveDatabasePath('   '), resolve(DEFAULT_GAME_DB_PATH));
+  assert.equal(resolveDatabasePath(':memory:'), ':memory:');
+  assert.equal(resolveDatabasePath('  :memory:  '), ':memory:');
+  assert.equal(resolveDatabasePath('custom/data/beer.sqlite'), resolve('custom/data/beer.sqlite'));
+
+  const root = resolve('.local/tests');
+  mkdirSync(root, { recursive: true });
+  const dir = mkdtempSync(join(root, 'nested-db-'));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  // Simulates a nested mounted disk path like /var/data/beer-game.sqlite.
+  const nestedPath = join(dir, 'var', 'data', 'beer-game.sqlite');
+  const db = createSqliteDatabase(nestedPath);
+  try {
+    const repo = createGameRepository(db);
+    const { game } = repo.createSinglePlayerGame({ demandSequence: [4, 4] });
+    const reloaded = repo.getGameSnapshot(game.id);
+    assert.equal(reloaded.game.id, game.id);
+    assert.equal(reloaded.participants.length, 4);
+  } finally {
+    db.close();
   }
 });

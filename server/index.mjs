@@ -8,7 +8,7 @@ import { createUsageLedger } from './aiUsageLedger.mjs';
 import { createToolCallLogger, readLogConfig } from './aiToolCallLog.mjs';
 import { createCoachContexts } from './coachContexts.mjs';
 import { createSecurityLog } from './securityLog.mjs';
-import { createSqliteDatabase } from './db/sqliteAdapter.mjs';
+import { createSqliteDatabase, resolveDatabasePath } from './db/sqliteAdapter.mjs';
 import { createGameRepository } from './db/gameRepository.mjs';
 import {
   DEFAULT_LANDING_DIR,
@@ -28,7 +28,7 @@ export function createAgentServer({ env = process.env, fetchImpl = fetch, now = 
   const roomBroker = createRoomEventBroker({ now: () => new Date(now()).toISOString() });
   const getRepository = () => {
     if (!resolvedRepository) {
-      ownedDb = createSqliteDatabase(env.GAME_DB_PATH?.trim() || '.local/beer-game.sqlite');
+      ownedDb = createSqliteDatabase(resolveDatabasePath(env.GAME_DB_PATH));
       const completionHook = onGameCompleted ?? (
         env.ANALYTICS_EXPORT_ENABLED === 'false'
           ? undefined

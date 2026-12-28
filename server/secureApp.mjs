@@ -14,7 +14,7 @@ const inside = (root, target) => { const path = relative(root, target); return p
 
 export function createProductionServer({ apiServer = createAgentServer(), distPath = 'dist' } = {}) {
   const root = resolve(distPath);
-  return createServer((req, res) => {
+  const server = createServer((req, res) => {
     for (const [key, value] of Object.entries(SECURITY_HEADERS)) res.setHeader(key, value);
     if (req.url?.startsWith('/api/')) { apiServer.emit('request', req, res); return; }
     if (!['GET', 'HEAD'].includes(req.method)) { res.writeHead(405); res.end(); return; }
@@ -29,10 +29,38 @@ export function createProductionServer({ apiServer = createAgentServer(), distPa
       res.end(req.method === 'HEAD' ? undefined : readFileSync(target));
     } catch { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('Not found.'); }
   });
+  server.on('close', () => {
+    if (apiServer.listening) apiServer.close();
+    else apiServer.emit('close');
+  });
+  return server;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const server = createProductionServer();
   server.requestTimeout = 25_000;
-  server.listen(3001, '127.0.0.1', () => console.log('Production game with enforced security headers: http://127.0.0.1:3001'));
+  const port = Number(process.env.PORT ?? 3001);
+  if (!Number.isInteger(port) || port < 1 || port > 65_535) {
+    throw new Error('PORT must be an integer from 1 to 65535.');
+  }
+  const host = process.env.HOST?.trim() || (process.env.PORT ? '0.0.0.0' : '127.0.0.1');
+  server.listen(port, host, () => console.log(JSON.stringify({
+    event: 'server_started',
+    host,
+    port,
+    aiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+  })));
+  const shutdown = signal => {
+    console.info(JSON.stringify({ event: 'server_shutdown_requested', signal }));
+    server.close(error => {
+      if (error) {
+        console.error(JSON.stringify({ event: 'server_shutdown_failed', code: error.code ?? 'UNKNOWN' }));
+        process.exitCode = 1;
+        return;
+      }
+      console.info(JSON.stringify({ event: 'server_stopped', signal }));
+    });
+  };
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
+  process.once('SIGINT', () => shutdown('SIGINT'));
 }

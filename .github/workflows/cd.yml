@@ -52,19 +52,10 @@ jobs:
           retention-days: 7
           include-hidden-files: false
 
-      - name: Package backend runtime
+      - name: Package and smoke-test backend runtime
         run: |
           runtime_dir="$RUNNER_TEMP/beer-game-ai-backend-$GITHUB_SHA"
-          mkdir -p "$runtime_dir/server" "$runtime_dir/src/agent" "$runtime_dir/src/game"
-          cp server/secureApp.mjs server/index.mjs server/gemini.mjs server/workflows.mjs \
-            server/aiPolicy.mjs server/aiUsageLedger.mjs server/aiToolCallLog.mjs \
-            server/coachContexts.mjs server/securityLog.mjs "$runtime_dir/server/"
-          cp src/agent/aiLimits.ts src/agent/participantContext.ts src/agent/taskInput.ts \
-            src/agent/agentEvents.ts src/agent/boundedAgent.ts src/agent/decisionCoach.ts \
-            src/agent/candidateOrderSimulation.ts src/agent/gameAnalyst.ts \
-            src/agent/scenarioGenerator.ts "$runtime_dir/src/agent/"
-          cp src/game/gameEngine.ts src/game/gameConfig.ts "$runtime_dir/src/game/"
-          printf '{"type":"module"}\n' > "$runtime_dir/package.json"
+          node server/packageBackendArtifact.mjs --out "$runtime_dir" --smoke --dist dist
 
       - name: Upload backend runtime artifact
         uses: actions/upload-artifact@v7
