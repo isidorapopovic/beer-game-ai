@@ -1,17 +1,31 @@
-import { useState, useRef, type FormEvent } from "react";
+import { useState, useRef, useEffect, type FormEvent } from "react";
 import {
   createGameState,
   getGameSummary,
   submitOrder,
 } from "./game/gameEngine";
 import type { GameState } from "./game/gameEngine";
+import {
+  createPersistedGame,
+  submitPersistedTurn,
+} from "./game/gamePersistenceClient";
+import {
+  clearPlayerSession,
+  hydrateMultiplayerSession,
+  loadPlayerSession,
+  type RoleProjectedView,
+  type StoredPlayerSession,
+} from "./game/multiplayerClient";
+import { MultiplayerLobby } from "./multiplayer/MultiplayerLobby";
+import { MultiplayerTurnView } from "./multiplayer/MultiplayerTurnView";
+import { ROLE_LABELS } from "./multiplayer/bullwhipMetrics";
 import type { CandidateOrderAdviceResult } from "./agent/candidateOrderSimulation";
 import type { DecisionCoachResult } from "./agent/decisionCoach";
 import type { PostGameAnalysisResult } from "./agent/gameAnalyst";
 import { generateScenarioDemand, type ScenarioDifficulty, type ScenarioType, type ScenarioSelectionResult } from "./agent/scenarioGenerator";
 import { requestAgent, requestCoachContext, AgentRequestError, type ActivityLoggingStatus, type AgentEvidence } from "./agent/agentClient";
 import { AiActivityLogging } from "./agent/AiActivityLogging";
-import { validateParticipantLabel } from "./agent/participantContext";
+import { getParticipantContext, validateParticipantLabel } from "./agent/participantContext";
 import { AiUsageEvidence } from "./agent/AiUsageEvidence";
 
 const currency = new Intl.NumberFormat("en-US", {
@@ -60,6 +74,132 @@ function App() {
   const [selectedScenario, setSelectedScenario] = useState<ScenarioType>("growth");
   const [selectedDifficulty, setSelectedDifficulty] = useState<ScenarioDifficulty>("medium");
   const aiBusy = candidateLoading || decisionCoachLoading || analysisLoading || scenarioLoading;
+  const persistedGameIdRef = useRef<string | null>(null);
+  const gameCreationPromiseRef = useRef<Promise<string | null> | null>(null);
+  const persistenceQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const initializedPersistenceRef = useRef(false);
+  const [appMode, setAppMode] = useState<"single_player" | "multiplayer">("single_player");
+  const [mpSession, setMpSession] = useState<StoredPlayerSession | null>(null);
+  const [mpView, setMpView] = useState<RoleProjectedView | null>(null);
+  const [savedMpSession, setSavedMpSession] = useState<StoredPlayerSession | null>(null);
+  const [hydratingMultiplayer, setHydratingMultiplayer] = useState(false);
+  const hydratedMpRef = useRef(false);
+  const [persistenceStatus, setPersistenceStatus] = useState<{
+    state: "idle" | "saving" | "saved" | "unavailable";
+    savedRounds: number;
+    gameId?: string;
+  }>({ state: "idle", savedRounds: 0 });
+
+  function startPersistedGame(demandSequence: readonly number[]) {
+    persistedGameIdRef.current = null;
+    persistenceQueueRef.current = Promise.resolve();
+    setPersistenceStatus({ state: "saving", savedRounds: 0 });
+
+    let participant;
+    try {
+      participant = getParticipantContext(participantLabel);
+    } catch {
+      participant = undefined;
+    }
+
+    const creation = createPersistedGame({ demandSequence, participant })
+      .then((result) => {
+        persistedGameIdRef.current = result.game.id;
+        setPersistenceStatus({
+          state: "saved",
+          savedRounds: 0,
+          gameId: result.game.id,
+        });
+        return result.game.id;
+      })
+      .catch(() => {
+        persistedGameIdRef.current = null;
+        setPersistenceStatus({ state: "unavailable", savedRounds: 0 });
+        return null;
+      });
+    gameCreationPromiseRef.current = creation;
+  }
+
+  useEffect(() => {
+    if (initializedPersistenceRef.current || !gameState) {
+      return;
+    }
+    initializedPersistenceRef.current = true;
+    startPersistedGame(gameState.demandSequence);
+  }, []);
+
+  useEffect(() => {
+    if (hydratedMpRef.current) return;
+    hydratedMpRef.current = true;
+    const stored = loadPlayerSession();
+    if (!stored) return;
+    setSavedMpSession(stored);
+    setHydratingMultiplayer(true);
+    void hydrateMultiplayerSession()
+      .then((hydratedView) => {
+        if (!hydratedView) {
+          setSavedMpSession(null);
+          return;
+        }
+        const activeSession: StoredPlayerSession = {
+          roomId: hydratedView.game.id,
+          joinCode: hydratedView.game.joinCode ?? stored.joinCode,
+          role: hydratedView.viewer.role,
+          playerToken: stored.playerToken,
+        };
+        setMpSession(activeSession);
+        setMpView(hydratedView);
+        setSavedMpSession(activeSession);
+        setAppMode("multiplayer");
+      })
+      .catch(() => {
+        // Keep the saved session banner so the player can retry manually in the lobby.
+      })
+      .finally(() => {
+        setHydratingMultiplayer(false);
+      });
+  }, []);
+
+  function handleEnterMultiplayerRoom(session: StoredPlayerSession, initialView: RoleProjectedView) {
+    setMpSession(session);
+    setMpView(initialView);
+    setSavedMpSession(session);
+    setAppMode("multiplayer");
+  }
+
+  function handleLeaveMultiplayerRoom() {
+    clearPlayerSession();
+    setMpSession(null);
+    setMpView(null);
+    setSavedMpSession(null);
+  }
+
+  async function handleResumeSavedRoom() {
+    const stored = loadPlayerSession();
+    if (!stored) {
+      setSavedMpSession(null);
+      return;
+    }
+    setHydratingMultiplayer(true);
+    try {
+      const hydratedView = await hydrateMultiplayerSession();
+      if (!hydratedView) {
+        setSavedMpSession(null);
+        return;
+      }
+      handleEnterMultiplayerRoom(
+        {
+          roomId: hydratedView.game.id,
+          joinCode: hydratedView.game.joinCode ?? stored.joinCode,
+          role: hydratedView.viewer.role,
+          playerToken: stored.playerToken,
+        },
+        hydratedView,
+      );
+    } finally {
+      setHydratingMultiplayer(false);
+    }
+  }
 
   if (!gameState) {
     return (
@@ -167,7 +307,9 @@ function App() {
     const demandSequence = generateScenarioDemand({
       scenario: scenarioSelection.scenario, difficulty: scenarioSelection.difficulty, seed: 5,
     });
-    setGameState(createGameState(undefined, demandSequence));
+    const nextState = createGameState(undefined, demandSequence);
+    setGameState(nextState);
+    startPersistedGame(nextState.demandSequence);
     setOrderInput(""); setActionError("");
     setCandidateAdvice(null); setCandidateError(""); setDecisionCoachResult(null);
     setDecisionCoachError(""); setPostGameAnalysis(null); setAnalysisError("");
@@ -219,10 +361,52 @@ function App() {
     const quantity = Number(orderInput);
 
     try {
-      setGameState(submitOrder(gameState, quantity));
+      const roundNumber = gameState.currentWeek;
+      const nextState = submitOrder(gameState, quantity);
+      const retailerAiTrace = decisionCoachResult
+        ? {
+            source: "decision_coach",
+            recommendedOrderQuantity: decisionCoachResult.recommendedOrderQuantity,
+            confidence: decisionCoachResult.confidence,
+            ...(agentEvidence?.runId ? { runId: agentEvidence.runId } : {}),
+          }
+        : candidateAdvice
+          ? {
+              source: "candidate_order_simulation",
+              recommendedOrderQuantity: candidateAdvice.recommendedOrderQuantity,
+              confidence: candidateAdvice.confidence,
+              ...(agentEvidence?.runId ? { runId: agentEvidence.runId } : {}),
+            }
+          : null;
+
+      setGameState(nextState);
       setOrderInput("");
       setActionError("");
 
+      persistenceQueueRef.current = persistenceQueueRef.current.then(async () => {
+        const gameId =
+          persistedGameIdRef.current ??
+          (gameCreationPromiseRef.current ? await gameCreationPromiseRef.current : null);
+        if (!gameId) {
+          return;
+        }
+        setPersistenceStatus((prev) => ({ ...prev, state: "saving", gameId }));
+        try {
+          await submitPersistedTurn({
+            gameId,
+            roundNumber,
+            orderQuantity: quantity,
+            aiTrace: retailerAiTrace,
+          });
+          setPersistenceStatus((prev) => ({
+            state: "saved",
+            savedRounds: Math.max(prev.savedRounds, roundNumber),
+            gameId,
+          }));
+        } catch {
+          setPersistenceStatus((prev) => ({ ...prev, state: "unavailable", gameId }));
+        }
+      });
 
       setCandidateAdvice(null);
       setCandidateError("");
@@ -249,8 +433,60 @@ function App() {
             <h1>Beer Distribution Game</h1>
           </div>
         </div>
-        <span className="role-label">Retailer</span>
+        <div className="masthead-actions">
+          <nav className="mode-switcher" aria-label="Game mode">
+            <button
+              type="button"
+              className={appMode === "single_player" ? "mode-tab mode-tab-active" : "mode-tab"}
+              aria-pressed={appMode === "single_player"}
+              onClick={() => setAppMode("single_player")}
+            >
+              Single-Player
+            </button>
+            <button
+              type="button"
+              className={appMode === "multiplayer" ? "mode-tab mode-tab-active" : "mode-tab"}
+              aria-pressed={appMode === "multiplayer"}
+              onClick={() => setAppMode("multiplayer")}
+            >
+              Multiplayer
+            </button>
+          </nav>
+          <span className="role-label">
+            {appMode === "multiplayer"
+              ? mpView
+                ? ROLE_LABELS[mpView.viewer.role]
+                : "Lobby"
+              : "Retailer"}
+          </span>
+        </div>
       </header>
+
+      {appMode === "multiplayer" ? (
+        hydratingMultiplayer && !mpView ? (
+          <section className="mp-card" role="status" aria-live="polite">
+            <p className="eyebrow">Reconnecting</p>
+            <h2>Restoring your room session…</h2>
+          </section>
+        ) : mpSession && mpView ? (
+          <MultiplayerTurnView
+            session={mpSession}
+            initialView={mpView}
+            onLeaveRoom={handleLeaveMultiplayerRoom}
+          />
+        ) : (
+          <MultiplayerLobby
+            participantLabel={participantLabel}
+            onParticipantLabelChange={setParticipantLabel}
+            participantError={participantError}
+            existingSession={savedMpSession}
+            onResumeExisting={() => { void handleResumeSavedRoom(); }}
+            onClearExisting={handleLeaveMultiplayerRoom}
+            onEnterRoom={handleEnterMultiplayerRoom}
+          />
+        )
+      ) : (
+        <>
 
       <section className="week-banner" aria-labelledby="week-heading">
         <div>
@@ -617,7 +853,18 @@ function App() {
       <footer className="footer-line">
         <span>Retailer</span>
         <span>Week {gameState.currentWeek} of {gameState.config.totalWeeks}</span>
+        <span>
+          {persistenceStatus.state === "saved"
+            ? `DB: saved (${persistenceStatus.savedRounds} rounds)`
+            : persistenceStatus.state === "saving"
+              ? "DB: saving..."
+              : persistenceStatus.state === "unavailable"
+                ? "DB: local-only"
+                : "DB: ready"}
+        </span>
       </footer>
+        </>
+      )}
     </main>
   );
 }

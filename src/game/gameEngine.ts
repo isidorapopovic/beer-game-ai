@@ -5,6 +5,7 @@ import {
   validateGameConfig,
 } from "./gameConfig.ts";
 import type { GameConfig } from "./gameConfig.ts";
+import { fulfillRoleDemand } from "./simulationStep.ts";
 
 export type Shipment = {
   arrivalWeek: number;
@@ -60,37 +61,24 @@ export function resolveWeek(input: ResolveWeekInput): WeekResult & {
     (total, shipment) => total + shipment.quantity,
     0,
   );
-  let availableInventory = input.openingInventory + incomingShipment;
-  const fulfilledBackorders = Math.min(
-    input.openingBackorders,
-    availableInventory,
-  );
-  availableInventory -= fulfilledBackorders;
-
-  const fulfilledCurrentDemand = Math.min(
-    input.customerDemand,
-    availableInventory,
-  );
-  availableInventory -= fulfilledCurrentDemand;
-
-  const backorders =
-    input.openingBackorders -
-    fulfilledBackorders +
-    input.customerDemand -
-    fulfilledCurrentDemand;
-  const weeklyCost =
-    availableInventory * input.config.inventoryCostPerUnit +
-    backorders * input.config.backorderCostPerUnit;
+  const fulfillment = fulfillRoleDemand({
+    openingInventory: input.openingInventory,
+    openingBackorders: input.openingBackorders,
+    incomingShipment,
+    demand: input.customerDemand,
+    inventoryCostPerUnit: input.config.inventoryCostPerUnit,
+    backorderCostPerUnit: input.config.backorderCostPerUnit,
+  });
 
   return {
     week: input.week,
     demand: input.customerDemand,
     incomingShipment,
-    inventory: availableInventory,
-    backorders,
-    unitsFulfilled: fulfilledBackorders + fulfilledCurrentDemand,
-    newlyBackorderedUnits: input.customerDemand - fulfilledCurrentDemand,
-    weeklyCost,
+    inventory: fulfillment.endingInventory,
+    backorders: fulfillment.endingBackorders,
+    unitsFulfilled: fulfillment.unitsFulfilled,
+    newlyBackorderedUnits: fulfillment.newlyBackorderedUnits,
+    weeklyCost: fulfillment.costs.totalCost,
     remainingShipments,
   };
 }

@@ -8,10 +8,56 @@ import { createUsageLedger } from './aiUsageLedger.mjs';
 import { createToolCallLogger, readLogConfig } from './aiToolCallLog.mjs';
 import { createCoachContexts } from './coachContexts.mjs';
 import { createSecurityLog } from './securityLog.mjs';
+import { createSqliteDatabase, resolveDatabasePath } from './db/sqliteAdapter.mjs';
+import { createGameRepository } from './db/gameRepository.mjs';
+import {
+  DEFAULT_LANDING_DIR,
+  createSessionExporter,
+} from './analytics/sessionExporter.mjs';
+import { createAiTurnScheduler } from './multiplayer/aiTurnScheduler.mjs';
+import {
+  broadcastMoveEvents,
+  createRoomEventBroker,
+} from './multiplayer/roomEventBroker.mjs';
+import { handleGameRoute } from './gameRoutes.mjs';
 
-export function createAgentServer({ env = process.env, fetchImpl = fetch, now = Date.now, onSecurityEvent, requestTimeoutMs } = {}) {
+export function createAgentServer({ env = process.env, fetchImpl = fetch, now = Date.now, onSecurityEvent, requestTimeoutMs, gameRepository, aiOrderDecider, onGameCompleted } = {}) {
   let policy; let configurationError; let ledger;
   const publicOrigin = env.PUBLIC_ORIGIN?.trim();
+  let ownedDb; let resolvedRepository = gameRepository;
+  let aiScheduler;
+  const roomBroker = createRoomEventBroker({ now: () => new Date(now()).toISOString() });
+  const getRepository = () => {
+    if (!resolvedRepository) {
+      ownedDb = createSqliteDatabase(resolveDatabasePath(env.GAME_DB_PATH));
+      const completionHook = onGameCompleted ?? (
+        env.ANALYTICS_EXPORT_ENABLED === 'false'
+          ? undefined
+          : (() => {
+              const exporter = createSessionExporter({
+                outputDir: env.ANALYTICS_LANDING_DIR?.trim() || DEFAULT_LANDING_DIR,
+                now: () => new Date(now()).toISOString(),
+              });
+              return (gameId, repo) => exporter.exportSession(repo, gameId);
+            })()
+      );
+      resolvedRepository = createGameRepository(ownedDb, {
+        now: () => new Date(now()).toISOString(),
+        onGameCompleted: completionHook,
+      });
+    }
+    return resolvedRepository;
+  };
+  const getAiScheduler = () => {
+    if (!aiScheduler) {
+      aiScheduler = createAiTurnScheduler({
+        repository: getRepository(),
+        onMoveSubmitted: (result) => broadcastMoveEvents(roomBroker, result),
+        ...(aiOrderDecider ? { decideAiOrder: aiOrderDecider } : {}),
+      });
+    }
+    return aiScheduler;
+  };
   const logger = createToolCallLogger({ config: readLogConfig(env), now });
   const contexts = createCoachContexts({ now });
   const emitSecurity = createSecurityLog({ env, now, onEvent: onSecurityEvent });
@@ -30,7 +76,7 @@ export function createAgentServer({ env = process.env, fetchImpl = fetch, now = 
     if (!env.GEMINI_API_KEY?.trim()) throw new AiPolicyError('CONFIGURATION', 'Gemini is not configured. Set GEMINI_API_KEY on the server, then restart it.');
     ledger = createUsageLedger({ policy, now });
   } catch (error) { configurationError = error; }
-  return createServer(async (req, res) => {
+  const server = createServer(async (req, res) => {
     let log; let terminal = false; let disconnected = false;
     let model; let result; let runError; let workflow = 'unknown'; let executedToolCalls = 0;
     const correlationId = `req_${randomUUID()}`; const startedAt = now();
@@ -60,6 +106,13 @@ export function createAgentServer({ env = process.env, fetchImpl = fetch, now = 
       dailyAllowanceUsd: policy?.dailyBudgetUsd, reconciliationVerified: policy?.reconcileVerified,
       activityLoggingEnabled: logger.enabled,
     });
+    const sendGameJson = (code, body) => {
+      if (res.destroyed) return;
+      res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify(body));
+    };
+    const benchmarksPath = env.ANALYTICS_BENCHMARKS_PATH?.trim() || '.local/lakehouse/serving/cohort_benchmarks.json';
+    if (await handleGameRoute({ req, res, send: sendGameJson, getRepository, getAiScheduler, roomBroker, benchmarksPath })) return;
     const contextRequest = req.url === '/api/agent/coach-context';
     if ((!contextRequest && req.url !== '/api/agent/run') || req.method !== 'POST') return send(404, { error: 'Not found.' });
     security('request.received', 'received', 'RECEIVED');
@@ -139,6 +192,8 @@ export function createAgentServer({ env = process.env, fetchImpl = fetch, now = 
     result.evidence.logging = log.status();
     return send(200, result);
   });
+  server.on('close', () => { aiScheduler?.stop(); roomBroker.closeAll(); ownedDb?.close(); });
+  return server;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

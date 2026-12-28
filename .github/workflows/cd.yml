@@ -56,19 +56,10 @@ jobs:
           retention-days: 7
           include-hidden-files: false
 
-      - name: Package backend runtime
+      - name: Package and smoke-test backend runtime
         run: |
           runtime_dir="$RUNNER_TEMP/beer-game-ai-backend-$GITHUB_SHA"
-          mkdir -p "$runtime_dir/server" "$runtime_dir/src/agent" "$runtime_dir/src/game"
-          cp server/secureApp.mjs server/index.mjs server/gemini.mjs server/workflows.mjs \
-            server/aiPolicy.mjs server/aiUsageLedger.mjs server/aiToolCallLog.mjs \
-            server/coachContexts.mjs server/securityLog.mjs "$runtime_dir/server/"
-          cp src/agent/aiLimits.ts src/agent/participantContext.ts src/agent/taskInput.ts \
-            src/agent/agentEvents.ts src/agent/boundedAgent.ts src/agent/decisionCoach.ts \
-            src/agent/candidateOrderSimulation.ts src/agent/gameAnalyst.ts \
-            src/agent/scenarioGenerator.ts "$runtime_dir/src/agent/"
-          cp src/game/gameEngine.ts src/game/gameConfig.ts "$runtime_dir/src/game/"
-          printf '{"type":"module"}\n' > "$runtime_dir/package.json"
+          node server/packageBackendArtifact.mjs --out "$runtime_dir" --smoke --dist dist
 
       - name: Upload backend runtime artifact
         uses: actions/upload-artifact@v7
@@ -88,15 +79,28 @@ jobs:
     permissions: {}
     steps:
       - name: Trigger and monitor Render deployment
+        id: render_deploy
         env:
           RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
           RENDER_SERVICE_ID: ${{ vars.RENDER_SERVICE_ID }}
         run: |
           set -euo pipefail
 
-          if [[ -z "$RENDER_API_KEY" ]]; then
-            echo "RENDER_API_KEY is missing from the production environment secrets." >&2
-            exit 1
+          if [[ -z "$RENDER_API_KEY" || -z "$RENDER_SERVICE_ID" ]]; then
+            missing=()
+            [[ -z "$RENDER_API_KEY" ]] && missing+=("RENDER_API_KEY secret")
+            [[ -z "$RENDER_SERVICE_ID" ]] && missing+=("RENDER_SERVICE_ID variable")
+            msg="Render deploy skipped: ${missing[*]} not configured yet in the production environment."
+            echo "$msg"
+            {
+              echo "### Render Deployment Skipped"
+              echo ""
+              echo "- $msg"
+              echo "- Build, backend packaging, and artifact boot smoke checks still passed."
+              echo "- Once \`RENDER_API_KEY\`, \`RENDER_SERVICE_ID\`, and \`PUBLIC_APP_URL\` are configured, pushes to \`main\` will deploy automatically."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "deployed=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
           if [[ ! "$RENDER_SERVICE_ID" =~ ^srv-[A-Za-z0-9_-]+$ ]]; then
             echo "RENDER_SERVICE_ID is missing or does not look like a Render web service ID." >&2
@@ -133,6 +137,7 @@ jobs:
                   exit 1
                 fi
                 echo "Render reports commit $deployed_sha live."
+                echo "deployed=true" >> "$GITHUB_OUTPUT"
                 exit 0
                 ;;
               build_failed|update_failed|pre_deploy_failed|canceled|deactivated)
@@ -147,6 +152,7 @@ jobs:
           exit 1
 
       - name: Verify production HTTPS endpoints
+        if: steps.render_deploy.outputs.deployed == 'true'
         env:
           PUBLIC_APP_URL: ${{ vars.PUBLIC_APP_URL }}
         run: |
