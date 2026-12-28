@@ -9,6 +9,16 @@ import {
   createPersistedGame,
   submitPersistedTurn,
 } from "./game/gamePersistenceClient";
+import {
+  clearPlayerSession,
+  hydrateMultiplayerSession,
+  loadPlayerSession,
+  type RoleProjectedView,
+  type StoredPlayerSession,
+} from "./game/multiplayerClient";
+import { MultiplayerLobby } from "./multiplayer/MultiplayerLobby";
+import { MultiplayerTurnView } from "./multiplayer/MultiplayerTurnView";
+import { ROLE_LABELS } from "./multiplayer/bullwhipMetrics";
 import type { CandidateOrderAdviceResult } from "./agent/candidateOrderSimulation";
 import type { DecisionCoachResult } from "./agent/decisionCoach";
 import type { PostGameAnalysisResult } from "./agent/gameAnalyst";
@@ -68,6 +78,12 @@ function App() {
   const gameCreationPromiseRef = useRef<Promise<string | null> | null>(null);
   const persistenceQueueRef = useRef<Promise<void>>(Promise.resolve());
   const initializedPersistenceRef = useRef(false);
+  const [appMode, setAppMode] = useState<"single_player" | "multiplayer">("single_player");
+  const [mpSession, setMpSession] = useState<StoredPlayerSession | null>(null);
+  const [mpView, setMpView] = useState<RoleProjectedView | null>(null);
+  const [savedMpSession, setSavedMpSession] = useState<StoredPlayerSession | null>(null);
+  const [hydratingMultiplayer, setHydratingMultiplayer] = useState(false);
+  const hydratedMpRef = useRef(false);
   const [persistenceStatus, setPersistenceStatus] = useState<{
     state: "idle" | "saving" | "saved" | "unavailable";
     savedRounds: number;
@@ -111,6 +127,79 @@ function App() {
     initializedPersistenceRef.current = true;
     startPersistedGame(gameState.demandSequence);
   }, []);
+
+  useEffect(() => {
+    if (hydratedMpRef.current) return;
+    hydratedMpRef.current = true;
+    const stored = loadPlayerSession();
+    if (!stored) return;
+    setSavedMpSession(stored);
+    setHydratingMultiplayer(true);
+    void hydrateMultiplayerSession()
+      .then((hydratedView) => {
+        if (!hydratedView) {
+          setSavedMpSession(null);
+          return;
+        }
+        const activeSession: StoredPlayerSession = {
+          roomId: hydratedView.game.id,
+          joinCode: hydratedView.game.joinCode ?? stored.joinCode,
+          role: hydratedView.viewer.role,
+          playerToken: stored.playerToken,
+        };
+        setMpSession(activeSession);
+        setMpView(hydratedView);
+        setSavedMpSession(activeSession);
+        setAppMode("multiplayer");
+      })
+      .catch(() => {
+        // Keep the saved session banner so the player can retry manually in the lobby.
+      })
+      .finally(() => {
+        setHydratingMultiplayer(false);
+      });
+  }, []);
+
+  function handleEnterMultiplayerRoom(session: StoredPlayerSession, initialView: RoleProjectedView) {
+    setMpSession(session);
+    setMpView(initialView);
+    setSavedMpSession(session);
+    setAppMode("multiplayer");
+  }
+
+  function handleLeaveMultiplayerRoom() {
+    clearPlayerSession();
+    setMpSession(null);
+    setMpView(null);
+    setSavedMpSession(null);
+  }
+
+  async function handleResumeSavedRoom() {
+    const stored = loadPlayerSession();
+    if (!stored) {
+      setSavedMpSession(null);
+      return;
+    }
+    setHydratingMultiplayer(true);
+    try {
+      const hydratedView = await hydrateMultiplayerSession();
+      if (!hydratedView) {
+        setSavedMpSession(null);
+        return;
+      }
+      handleEnterMultiplayerRoom(
+        {
+          roomId: hydratedView.game.id,
+          joinCode: hydratedView.game.joinCode ?? stored.joinCode,
+          role: hydratedView.viewer.role,
+          playerToken: stored.playerToken,
+        },
+        hydratedView,
+      );
+    } finally {
+      setHydratingMultiplayer(false);
+    }
+  }
 
   if (!gameState) {
     return (
@@ -344,8 +433,60 @@ function App() {
             <h1>Beer Distribution Game</h1>
           </div>
         </div>
-        <span className="role-label">Retailer</span>
+        <div className="masthead-actions">
+          <nav className="mode-switcher" aria-label="Game mode">
+            <button
+              type="button"
+              className={appMode === "single_player" ? "mode-tab mode-tab-active" : "mode-tab"}
+              aria-pressed={appMode === "single_player"}
+              onClick={() => setAppMode("single_player")}
+            >
+              Single-Player
+            </button>
+            <button
+              type="button"
+              className={appMode === "multiplayer" ? "mode-tab mode-tab-active" : "mode-tab"}
+              aria-pressed={appMode === "multiplayer"}
+              onClick={() => setAppMode("multiplayer")}
+            >
+              Multiplayer
+            </button>
+          </nav>
+          <span className="role-label">
+            {appMode === "multiplayer"
+              ? mpView
+                ? ROLE_LABELS[mpView.viewer.role]
+                : "Lobby"
+              : "Retailer"}
+          </span>
+        </div>
       </header>
+
+      {appMode === "multiplayer" ? (
+        hydratingMultiplayer && !mpView ? (
+          <section className="mp-card" role="status" aria-live="polite">
+            <p className="eyebrow">Reconnecting</p>
+            <h2>Restoring your room session…</h2>
+          </section>
+        ) : mpSession && mpView ? (
+          <MultiplayerTurnView
+            session={mpSession}
+            initialView={mpView}
+            onLeaveRoom={handleLeaveMultiplayerRoom}
+          />
+        ) : (
+          <MultiplayerLobby
+            participantLabel={participantLabel}
+            onParticipantLabelChange={setParticipantLabel}
+            participantError={participantError}
+            existingSession={savedMpSession}
+            onResumeExisting={() => { void handleResumeSavedRoom(); }}
+            onClearExisting={handleLeaveMultiplayerRoom}
+            onEnterRoom={handleEnterMultiplayerRoom}
+          />
+        )
+      ) : (
+        <>
 
       <section className="week-banner" aria-labelledby="week-heading">
         <div>
@@ -722,6 +863,8 @@ function App() {
                 : "DB: ready"}
         </span>
       </footer>
+        </>
+      )}
     </main>
   );
 }
