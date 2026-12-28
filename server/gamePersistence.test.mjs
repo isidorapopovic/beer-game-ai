@@ -25,7 +25,7 @@ test('migrations create all 4 domain tables and re-run idempotently', () => {
   const db = createSqliteDatabase(':memory:');
   try {
     const first = runMigrations(db);
-    assert.deepEqual(first, ['001_initial_schema.sql']);
+    assert.deepEqual(first, ['001_initial_schema.sql', '002_multiplayer_rooms.sql']);
 
     const tables = db
       .all("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name ASC")

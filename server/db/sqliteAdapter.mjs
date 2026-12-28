@@ -55,6 +55,11 @@ export function createSqliteDatabase(filePath = '.local/beer-game.sqlite') {
   const adapter = {
     dialect: 'sqlite',
     path: targetPath,
+    // PostgreSQL adapters set ' FOR UPDATE'; SQLite serializes writes via BEGIN IMMEDIATE.
+    forUpdateClause: '',
+    isClosed() {
+      return closed;
+    },
     exec(sql) {
       db.exec(sql);
     },

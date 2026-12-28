@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { CUSTOMER_DEMAND } from '../../src/game/gameConfig.ts';
 import {
   DEFAULT_SIMULATION_RULES,
@@ -11,13 +11,20 @@ import { decideAiRoleOrder } from '../../src/game/aiRolePolicy.ts';
 import { runMigrations } from './migrator.mjs';
 import { isUniqueConstraintError } from './sqliteAdapter.mjs';
 
+export const ROLE_ALIASES = Object.freeze({
+  manufacturer: 'factory',
+});
+
 const AI_ROLE_LABELS = {
+  retailer: 'AI Retailer',
   wholesaler: 'AI Wholesaler',
   distributor: 'AI Distributor',
-  factory: 'AI Factory',
+  factory: 'AI Manufacturer',
 };
 
+const JOIN_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const ROLE_ORDER = new Map(SUPPLY_CHAIN_ROLES.map((role, index) => [role, index]));
+const GAME_ID_PREFIX_PATTERN = /^game_/i;
 
 export class GameNotFoundError extends Error {
   constructor(message = 'Game not found.') {
@@ -46,6 +53,45 @@ export class InvalidTurnError extends Error {
   }
 }
 
+export class RoleConflictError extends Error {
+  constructor(message = 'Role is already claimed by another player.') {
+    super(message);
+    this.name = 'RoleConflictError';
+    this.status = 409;
+    this.code = 'ROLE_TAKEN';
+  }
+}
+
+export class RoleForbiddenError extends Error {
+  constructor(message = 'Action is not allowed for this role.') {
+    super(message);
+    this.name = 'RoleForbiddenError';
+    this.status = 403;
+    this.code = 'ROLE_FORBIDDEN';
+  }
+}
+
+export function normalizeRole(role) {
+  if (typeof role !== 'string') {
+    throw new InvalidTurnError('Role must be a string.');
+  }
+  const lowered = role.trim().toLowerCase();
+  const canonical = Object.hasOwn(ROLE_ALIASES, lowered) ? ROLE_ALIASES[lowered] : lowered;
+  if (!SUPPLY_CHAIN_ROLES.includes(canonical)) {
+    throw new InvalidTurnError(`Unknown supply-chain role "${role}".`);
+  }
+  return canonical;
+}
+
+function generateJoinCode() {
+  const bytes = randomBytes(6);
+  let code = '';
+  for (let i = 0; i < 6; i += 1) {
+    code += JOIN_CODE_ALPHABET[bytes[i] & 31];
+  }
+  return code;
+}
+
 function parseJson(value) {
   if (value === null || value === undefined) return null;
   return typeof value === 'string' ? JSON.parse(value) : value;
@@ -63,9 +109,44 @@ function validateDemandSequence(input) {
   });
 }
 
+function validateRoleAssignments(input) {
+  const assignments = {
+    retailer: 'human',
+    wholesaler: 'human',
+    distributor: 'human',
+    factory: 'human',
+  };
+
+  if (input === undefined || input === null) {
+    return assignments;
+  }
+  if (typeof input !== 'object' || Array.isArray(input)) {
+    throw new InvalidTurnError('Role assignments must be an object.');
+  }
+
+  let factoryExplicit;
+  let manufacturerExplicit;
+  for (const [rawRole, rawController] of Object.entries(input)) {
+    const canonical = normalizeRole(rawRole);
+    if (rawController !== 'human' && rawController !== 'ai') {
+      throw new InvalidTurnError(`Controller for role "${rawRole}" must be "human" or "ai".`);
+    }
+    if (rawRole.trim().toLowerCase() === 'factory') factoryExplicit = rawController;
+    if (rawRole.trim().toLowerCase() === 'manufacturer') manufacturerExplicit = rawController;
+    assignments[canonical] = rawController;
+  }
+
+  if (factoryExplicit !== undefined && manufacturerExplicit !== undefined && factoryExplicit !== manufacturerExplicit) {
+    throw new InvalidTurnError('Conflicting controller assignments for "factory" and "manufacturer".');
+  }
+
+  return assignments;
+}
+
 function mapGameRow(row) {
   return {
     id: row.id,
+    joinCode: row.join_code ?? null,
     mode: row.mode,
     status: row.status,
     currentRound: Number(row.current_round),
@@ -161,9 +242,30 @@ function sortByRole(rows) {
 
 export function createGameRepository(db, { now = () => new Date().toISOString() } = {}) {
   runMigrations(db);
+  const forUpdateClause = db.forUpdateClause ?? '';
+
+  function resolveGameId(tx, gameIdOrCode) {
+    if (typeof gameIdOrCode !== 'string' || !gameIdOrCode.trim()) {
+      throw new GameNotFoundError('Game identifier is required.');
+    }
+    const trimmed = gameIdOrCode.trim();
+    const row = GAME_ID_PREFIX_PATTERN.test(trimmed)
+      ? tx.get('SELECT id FROM games WHERE id = $1', [trimmed])
+      : tx.get('SELECT id FROM games WHERE join_code = $1', [trimmed.toUpperCase()]);
+    if (!row) {
+      throw new GameNotFoundError(`Game "${trimmed}" was not found.`);
+    }
+    return row.id;
+  }
 
   function loadGame(tx, gameId) {
     const row = tx.get('SELECT * FROM games WHERE id = $1', [gameId]);
+    if (!row) throw new GameNotFoundError(`Game "${gameId}" was not found.`);
+    return mapGameRow(row);
+  }
+
+  function loadGameForUpdate(tx, gameId) {
+    const row = tx.get(`SELECT * FROM games WHERE id = $1${forUpdateClause}`, [gameId]);
     if (!row) throw new GameNotFoundError(`Game "${gameId}" was not found.`);
     return mapGameRow(row);
   }
@@ -172,6 +274,23 @@ export function createGameRepository(db, { now = () => new Date().toISOString() 
     return sortByRole(
       tx.all('SELECT * FROM game_participants WHERE game_id = $1', [gameId]).map(mapParticipantRow),
     );
+  }
+
+  function buildBarrierSummary(tx, gameId, roundNumber) {
+    const moves = tx
+      .all('SELECT * FROM moves WHERE game_id = $1 AND round_number = $2', [gameId, roundNumber])
+      .map(mapMoveRow);
+    const submittedSet = new Set(moves.map((move) => move.role));
+    const submittedRoles = SUPPLY_CHAIN_ROLES.filter((role) => submittedSet.has(role));
+    const pendingRoles = SUPPLY_CHAIN_ROLES.filter((role) => !submittedSet.has(role));
+    return {
+      roundNumber,
+      submittedCount: submittedRoles.length,
+      requiredCount: SUPPLY_CHAIN_ROLES.length,
+      submittedRoles,
+      pendingRoles,
+      moves,
+    };
   }
 
   function insertMove(tx, { gameId, participantId, roundNumber, role, actorType, orderQuantity, aiTrace, timestamp }) {
@@ -205,6 +324,90 @@ export function createGameRepository(db, { now = () => new Date().toISOString() 
     return mapMoveRow(tx.get('SELECT * FROM moves WHERE id = $1', [id]));
   }
 
+  function persistRoundResolution(tx, { game, roundNumber, orders, currentRoundState, timestamp }) {
+    const customerDemand = game.demandSequence[roundNumber - 1];
+    const stepOutput = stepBeerGameRound({
+      state: currentRoundState,
+      orders,
+      customerDemand,
+      rules: game.rules,
+    });
+
+    const roundStates = [];
+    for (const role of SUPPLY_CHAIN_ROLES) {
+      const outcome = stepOutput.roleOutcomes[role];
+      const nextRoleState = stepOutput.nextState.roles[role];
+      const stateRowId = `rstate_${randomUUID()}`;
+      tx.run(
+        `INSERT INTO round_states (
+          id, game_id, round_number, role, customer_demand,
+          opening_inventory, opening_backorders, incoming_shipment, incoming_demand,
+          order_placed, units_shipped, newly_backordered_units,
+          ending_inventory, ending_backorders,
+          holding_cost, backorder_cost, total_cost,
+          incoming_shipments_json, incoming_orders_json, resolved_at
+        ) VALUES (
+          $1, $2, $3, $4, $5,
+          $6, $7, $8, $9,
+          $10, $11, $12,
+          $13, $14,
+          $15, $16, $17,
+          $18, $19, $20
+        )`,
+        [
+          stateRowId,
+          game.id,
+          roundNumber,
+          role,
+          customerDemand,
+          outcome.openingInventory,
+          outcome.openingBackorders,
+          outcome.incomingShipment,
+          outcome.incomingDemand,
+          outcome.orderPlaced,
+          outcome.unitsShipped,
+          outcome.newlyBackorderedUnits,
+          outcome.endingInventory,
+          outcome.endingBackorders,
+          outcome.costs.holdingCost,
+          outcome.costs.backorderCost,
+          outcome.costs.totalCost,
+          JSON.stringify(nextRoleState.incomingShipments),
+          JSON.stringify(nextRoleState.incomingOrders),
+          timestamp,
+        ],
+      );
+      roundStates.push(
+        mapRoundStateRow(tx.get('SELECT * FROM round_states WHERE id = $1', [stateRowId])),
+      );
+    }
+
+    // Compare-and-swap update prevents double-advancing even under concurrent transactions.
+    const updateResult = roundNumber === game.totalRounds
+      ? tx.run(
+          "UPDATE games SET status = $1, updated_at = $2 WHERE id = $3 AND current_round = $4 AND status = 'in_progress'",
+          ['completed', timestamp, game.id, roundNumber],
+        )
+      : tx.run(
+          "UPDATE games SET current_round = $1, updated_at = $2 WHERE id = $3 AND current_round = $4 AND status = 'in_progress'",
+          [roundNumber + 1, timestamp, game.id, roundNumber],
+        );
+
+    if (Number(updateResult?.changes) !== 1) {
+      throw new InvalidTurnError(`Round ${roundNumber} was already advanced.`);
+    }
+
+    const updatedGame = loadGame(tx, game.id);
+    return { updatedGame, roundStates, stepOutput };
+  }
+
+  function loadPreviousRoundRows(tx, gameId, roundNumber) {
+    if (roundNumber <= 1) return [];
+    return tx
+      .all('SELECT * FROM round_states WHERE game_id = $1 AND round_number = $2', [gameId, roundNumber - 1])
+      .map(mapRoundStateRow);
+  }
+
   return {
     createSinglePlayerGame({ demandSequence, rules, sessionId = null, displayLabel = null } = {}) {
       const validatedRules = validateSimulationRules(rules ?? DEFAULT_SIMULATION_RULES);
@@ -215,10 +418,11 @@ export function createGameRepository(db, { now = () => new Date().toISOString() 
       return db.transaction((tx) => {
         tx.run(
           `INSERT INTO games (
-            id, mode, status, current_round, total_rounds, rules_json, demand_sequence_json, created_at, updated_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+            id, join_code, mode, status, current_round, total_rounds, rules_json, demand_sequence_json, created_at, updated_at
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
           [
             gameId,
+            null,
             'single_player',
             'in_progress',
             1,
@@ -259,10 +463,279 @@ export function createGameRepository(db, { now = () => new Date().toISOString() 
       });
     },
 
-    recordMove({ gameId, roundNumber, role, orderQuantity, aiTrace = null }) {
-      if (!SUPPLY_CHAIN_ROLES.includes(role)) {
-        throw new InvalidTurnError(`Unknown supply-chain role "${role}".`);
+    createMultiplayerRoom({ roles, demandSequence, rules, host } = {}) {
+      const validatedRules = validateSimulationRules(rules ?? DEFAULT_SIMULATION_RULES);
+      const validatedDemand = validateDemandSequence(demandSequence ?? [...CUSTOMER_DEMAND]);
+      const assignments = validateRoleAssignments(roles);
+
+      let hostRole = null;
+      if (host !== undefined && host !== null) {
+        if (typeof host !== 'object' || Array.isArray(host)) {
+          throw new InvalidTurnError('Host details must be an object.');
+        }
+        hostRole = normalizeRole(host.role);
+        if (assignments[hostRole] !== 'human') {
+          throw new RoleForbiddenError(`Host role "${hostRole}" must be assigned to a human controller.`);
+        }
       }
+
+      const timestamp = now();
+      const gameId = `game_${randomUUID()}`;
+
+      return db.transaction((tx) => {
+        let insertedJoinCode = null;
+        for (let attempt = 0; attempt < 5; attempt += 1) {
+          const candidateCode = generateJoinCode();
+          try {
+            tx.run(
+              `INSERT INTO games (
+                id, join_code, mode, status, current_round, total_rounds, rules_json, demand_sequence_json, created_at, updated_at
+              ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+              [
+                gameId,
+                candidateCode,
+                'multiplayer',
+                'in_progress',
+                1,
+                validatedDemand.length,
+                JSON.stringify(validatedRules),
+                JSON.stringify(validatedDemand),
+                timestamp,
+                timestamp,
+              ],
+            );
+            insertedJoinCode = candidateCode;
+            break;
+          } catch (error) {
+            if (!isUniqueConstraintError(error) || attempt === 4) {
+              throw error;
+            }
+          }
+        }
+
+        if (!insertedJoinCode) {
+          throw new Error('Could not generate a unique room join code.');
+        }
+
+        for (const role of SUPPLY_CHAIN_ROLES) {
+          const controllerType = assignments[role];
+          const isHost = hostRole === role;
+          tx.run(
+            `INSERT INTO game_participants (
+              id, game_id, role, controller_type, session_id, display_label, policy_name, created_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+            [
+              `part_${randomUUID()}`,
+              gameId,
+              role,
+              controllerType,
+              isHost ? (host.sessionId ?? null) : null,
+              controllerType === 'ai'
+                ? AI_ROLE_LABELS[role]
+                : (isHost ? (host.displayLabel ?? null) : null),
+              controllerType === 'ai' ? 'base_stock_anchor_v1' : 'human_player',
+              timestamp,
+            ],
+          );
+        }
+
+        const game = loadGame(tx, gameId);
+        const participants = loadParticipants(tx, gameId);
+        const { moves: _moves, ...barrier } = buildBarrierSummary(tx, gameId, 1);
+        return {
+          game,
+          participants,
+          currentRoundState: createInitialRoundState({ rules: validatedRules }),
+          barrier,
+        };
+      });
+    },
+
+    joinRoom({ gameIdOrCode, role, sessionId, displayLabel = null }) {
+      const canonicalRole = normalizeRole(role);
+      if (typeof sessionId !== 'string' || !sessionId.trim()) {
+        throw new InvalidTurnError('A valid sessionId is required to join a role.');
+      }
+
+      return db.transaction((tx) => {
+        const gameId = resolveGameId(tx, gameIdOrCode);
+        const game = loadGameForUpdate(tx, gameId);
+        if (game.mode !== 'multiplayer') {
+          throw new InvalidTurnError('Only multiplayer rooms can be joined.');
+        }
+
+        const participants = loadParticipants(tx, gameId);
+        const participant = participants.find((entry) => entry.role === canonicalRole);
+        if (!participant) {
+          throw new GameNotFoundError(`Role "${canonicalRole}" was not found in room "${gameId}".`);
+        }
+        if (participant.controllerType !== 'human') {
+          throw new RoleForbiddenError(`Role "${canonicalRole}" is controlled by AI.`);
+        }
+        if (participant.sessionId && participant.sessionId !== sessionId) {
+          throw new RoleConflictError(`Role "${canonicalRole}" is already claimed by another player.`);
+        }
+
+        tx.run(
+          'UPDATE game_participants SET session_id = $1, display_label = $2 WHERE id = $3',
+          [sessionId, displayLabel ?? participant.displayLabel ?? null, participant.id],
+        );
+
+        const updatedParticipants = loadParticipants(tx, gameId);
+        const updatedParticipant = updatedParticipants.find((entry) => entry.role === canonicalRole);
+        const { moves: _moves, ...barrier } = buildBarrierSummary(tx, gameId, game.currentRound);
+        return {
+          game,
+          participant: updatedParticipant,
+          participants: updatedParticipants,
+          barrier,
+        };
+      });
+    },
+
+    submitRoleMove({
+      gameIdOrCode,
+      roundNumber,
+      role,
+      orderQuantity,
+      actorType = 'human',
+      sessionId = null,
+      aiTrace = null,
+    }) {
+      const canonicalRole = normalizeRole(role);
+      if (!Number.isInteger(roundNumber) || !Number.isFinite(roundNumber) || roundNumber < 1) {
+        throw new InvalidTurnError('Round number must be a positive integer.');
+      }
+      if (typeof orderQuantity !== 'number' || !Number.isFinite(orderQuantity) || orderQuantity < 0) {
+        throw new InvalidTurnError('Order quantity must be a finite, non-negative number.');
+      }
+      if (actorType !== 'human' && actorType !== 'ai') {
+        throw new InvalidTurnError('actorType must be "human" or "ai".');
+      }
+
+      const timestamp = now();
+
+      return db.transaction((tx) => {
+        const gameId = resolveGameId(tx, gameIdOrCode);
+        const game = loadGameForUpdate(tx, gameId);
+
+        if (roundNumber > game.totalRounds || roundNumber > game.currentRound) {
+          throw new InvalidTurnError(
+            `Round ${roundNumber} is not active (current round: ${game.currentRound}, total rounds: ${game.totalRounds}).`,
+          );
+        }
+
+        const participants = loadParticipants(tx, gameId);
+        const participant = participants.find((entry) => entry.role === canonicalRole);
+        if (!participant) {
+          throw new GameNotFoundError(`Participant for role "${canonicalRole}" in game "${gameId}" was not found.`);
+        }
+        if (participant.controllerType !== actorType) {
+          throw new RoleForbiddenError(
+            `Role "${canonicalRole}" is controlled by "${participant.controllerType}", not "${actorType}".`,
+          );
+        }
+        if (actorType === 'human' && participant.sessionId && sessionId && participant.sessionId !== sessionId) {
+          throw new RoleForbiddenError(`Role "${canonicalRole}" belongs to a different player session.`);
+        }
+
+        // Insert move first so UNIQUE (game_id, round_number, role) atomically blocks duplicates/races.
+        const move = insertMove(tx, {
+          gameId,
+          participantId: participant.id,
+          roundNumber,
+          role: canonicalRole,
+          actorType,
+          orderQuantity,
+          aiTrace,
+          timestamp,
+        });
+
+        if (game.status !== 'in_progress' || roundNumber !== game.currentRound) {
+          throw new InvalidTurnError(`Game "${gameId}" is not accepting moves for round ${roundNumber}.`);
+        }
+
+        const barrierWithMoves = buildBarrierSummary(tx, gameId, roundNumber);
+        const { moves: roundMoves, ...barrier } = barrierWithMoves;
+
+        if (roundMoves.length < SUPPLY_CHAIN_ROLES.length) {
+          return {
+            game,
+            move,
+            roundResolved: false,
+            barrier,
+            roundStates: [],
+            stepOutput: null,
+          };
+        }
+
+        const prevRows = loadPreviousRoundRows(tx, gameId, roundNumber);
+        const currentRoundState = reconstructRoundState(game, prevRows);
+        const orders = {};
+        for (const entry of roundMoves) {
+          orders[entry.role] = entry.orderQuantity;
+        }
+
+        const { updatedGame, roundStates, stepOutput } = persistRoundResolution(tx, {
+          game,
+          roundNumber,
+          orders,
+          currentRoundState,
+          timestamp,
+        });
+
+        return {
+          game: updatedGame,
+          move,
+          roundResolved: true,
+          barrier,
+          roundStates,
+          stepOutput,
+        };
+      });
+    },
+
+    getPendingAiRolesForRound(gameId, roundNumber) {
+      const game = loadGame(db, gameId);
+      if (game.status !== 'in_progress' || game.currentRound !== roundNumber) {
+        return { game, currentRoundState: null, pendingAiRoles: [] };
+      }
+
+      const participants = loadParticipants(db, gameId);
+      const { moves } = buildBarrierSummary(db, gameId, roundNumber);
+      const submittedSet = new Set(moves.map((move) => move.role));
+      const pendingParticipants = participants.filter(
+        (participant) => participant.controllerType === 'ai' && !submittedSet.has(participant.role),
+      );
+
+      if (pendingParticipants.length === 0) {
+        return { game, currentRoundState: null, pendingAiRoles: [] };
+      }
+
+      const prevRows = loadPreviousRoundRows(db, gameId, roundNumber);
+      const prevRowByRole = Object.fromEntries(prevRows.map((row) => [row.role, row]));
+      const currentRoundState = reconstructRoundState(game, prevRows);
+
+      return {
+        game,
+        currentRoundState,
+        pendingAiRoles: pendingParticipants.map((participant) => ({
+          participant,
+          roleState: currentRoundState.roles[participant.role],
+          observedDemand: prevRowByRole[participant.role]?.incomingDemand ?? 4,
+        })),
+      };
+    },
+
+    getRoomSnapshot(gameIdOrCode) {
+      const gameId = resolveGameId(db, gameIdOrCode);
+      const snapshot = this.getGameSnapshot(gameId);
+      const { moves: _moves, ...barrier } = buildBarrierSummary(db, gameId, snapshot.game.currentRound);
+      return { ...snapshot, barrier };
+    },
+
+    recordMove({ gameId, roundNumber, role, orderQuantity, aiTrace = null }) {
+      const canonicalRole = normalizeRole(role);
       if (!Number.isInteger(roundNumber) || !Number.isFinite(roundNumber) || roundNumber < 1) {
         throw new InvalidTurnError('Round number must be a positive integer.');
       }
@@ -274,17 +747,17 @@ export function createGameRepository(db, { now = () => new Date().toISOString() 
         loadGame(tx, gameId);
         const participantRow = tx.get(
           'SELECT * FROM game_participants WHERE game_id = $1 AND role = $2',
-          [gameId, role],
+          [gameId, canonicalRole],
         );
         if (!participantRow) {
-          throw new GameNotFoundError(`Participant for role "${role}" in game "${gameId}" was not found.`);
+          throw new GameNotFoundError(`Participant for role "${canonicalRole}" in game "${gameId}" was not found.`);
         }
 
         return insertMove(tx, {
           gameId,
           participantId: participantRow.id,
           roundNumber,
-          role,
+          role: canonicalRole,
           actorType: participantRow.controller_type,
           orderQuantity,
           aiTrace,
@@ -304,7 +777,7 @@ export function createGameRepository(db, { now = () => new Date().toISOString() 
       const timestamp = now();
 
       return db.transaction((tx) => {
-        const game = loadGame(tx, gameId);
+        const game = loadGameForUpdate(tx, gameId);
         if (roundNumber > game.totalRounds || roundNumber > game.currentRound) {
           throw new InvalidTurnError(
             `Round ${roundNumber} is not active (current round: ${game.currentRound}, total rounds: ${game.totalRounds}).`,
@@ -314,8 +787,6 @@ export function createGameRepository(db, { now = () => new Date().toISOString() 
         const participants = loadParticipants(tx, gameId);
         const participantByRole = Object.fromEntries(participants.map((p) => [p.role, p]));
 
-        // Insert the human move first so the UNIQUE (game_id, round_number, role) constraint
-        // immediately rejects duplicate submissions or race conditions with HTTP 409.
         const retailerMove = insertMove(tx, {
           gameId,
           participantId: participantByRole.retailer.id,
@@ -331,12 +802,7 @@ export function createGameRepository(db, { now = () => new Date().toISOString() 
           throw new InvalidTurnError(`Game "${gameId}" is not accepting turns for round ${roundNumber}.`);
         }
 
-        const prevRows = roundNumber === 1
-          ? []
-          : tx.all(
-              'SELECT * FROM round_states WHERE game_id = $1 AND round_number = $2',
-              [gameId, roundNumber - 1],
-            ).map(mapRoundStateRow);
+        const prevRows = loadPreviousRoundRows(tx, gameId, roundNumber);
         const prevRowByRole = Object.fromEntries(prevRows.map((row) => [row.role, row]));
 
         const currentRoundState = reconstructRoundState(game, prevRows);
@@ -367,80 +833,18 @@ export function createGameRepository(db, { now = () => new Date().toISOString() 
           roundMoves.push(aiMove);
         }
 
-        const customerDemand = game.demandSequence[roundNumber - 1];
-        const stepOutput = stepBeerGameRound({
-          state: currentRoundState,
+        const { updatedGame, roundStates, stepOutput } = persistRoundResolution(tx, {
+          game,
+          roundNumber,
           orders,
-          customerDemand,
-          rules: game.rules,
+          currentRoundState,
+          timestamp,
         });
 
-        const insertedRoundStates = [];
-        for (const role of SUPPLY_CHAIN_ROLES) {
-          const outcome = stepOutput.roleOutcomes[role];
-          const nextRoleState = stepOutput.nextState.roles[role];
-          const stateRowId = `rstate_${randomUUID()}`;
-          tx.run(
-            `INSERT INTO round_states (
-              id, game_id, round_number, role, customer_demand,
-              opening_inventory, opening_backorders, incoming_shipment, incoming_demand,
-              order_placed, units_shipped, newly_backordered_units,
-              ending_inventory, ending_backorders,
-              holding_cost, backorder_cost, total_cost,
-              incoming_shipments_json, incoming_orders_json, resolved_at
-            ) VALUES (
-              $1, $2, $3, $4, $5,
-              $6, $7, $8, $9,
-              $10, $11, $12,
-              $13, $14,
-              $15, $16, $17,
-              $18, $19, $20
-            )`,
-            [
-              stateRowId,
-              gameId,
-              roundNumber,
-              role,
-              customerDemand,
-              outcome.openingInventory,
-              outcome.openingBackorders,
-              outcome.incomingShipment,
-              outcome.incomingDemand,
-              outcome.orderPlaced,
-              outcome.unitsShipped,
-              outcome.newlyBackorderedUnits,
-              outcome.endingInventory,
-              outcome.endingBackorders,
-              outcome.costs.holdingCost,
-              outcome.costs.backorderCost,
-              outcome.costs.totalCost,
-              JSON.stringify(nextRoleState.incomingShipments),
-              JSON.stringify(nextRoleState.incomingOrders),
-              timestamp,
-            ],
-          );
-          insertedRoundStates.push(
-            mapRoundStateRow(tx.get('SELECT * FROM round_states WHERE id = $1', [stateRowId])),
-          );
-        }
-
-        if (roundNumber === game.totalRounds) {
-          tx.run(
-            'UPDATE games SET status = $1, updated_at = $2 WHERE id = $3',
-            ['completed', timestamp, gameId],
-          );
-        } else {
-          tx.run(
-            'UPDATE games SET current_round = $1, updated_at = $2 WHERE id = $3',
-            [roundNumber + 1, timestamp, gameId],
-          );
-        }
-
-        const updatedGame = loadGame(tx, gameId);
         return {
           game: updatedGame,
           moves: roundMoves,
-          roundStates: insertedRoundStates,
+          roundStates,
           stepOutput,
         };
       });

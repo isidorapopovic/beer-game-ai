@@ -10,17 +10,28 @@ import { createCoachContexts } from './coachContexts.mjs';
 import { createSecurityLog } from './securityLog.mjs';
 import { createSqliteDatabase } from './db/sqliteAdapter.mjs';
 import { createGameRepository } from './db/gameRepository.mjs';
+import { createAiTurnScheduler } from './multiplayer/aiTurnScheduler.mjs';
 import { handleGameRoute } from './gameRoutes.mjs';
 
-export function createAgentServer({ env = process.env, fetchImpl = fetch, now = Date.now, onSecurityEvent, requestTimeoutMs, gameRepository } = {}) {
+export function createAgentServer({ env = process.env, fetchImpl = fetch, now = Date.now, onSecurityEvent, requestTimeoutMs, gameRepository, aiOrderDecider } = {}) {
   let policy; let configurationError; let ledger;
   let ownedDb; let resolvedRepository = gameRepository;
+  let aiScheduler;
   const getRepository = () => {
     if (!resolvedRepository) {
       ownedDb = createSqliteDatabase(env.GAME_DB_PATH?.trim() || '.local/beer-game.sqlite');
       resolvedRepository = createGameRepository(ownedDb, { now: () => new Date(now()).toISOString() });
     }
     return resolvedRepository;
+  };
+  const getAiScheduler = () => {
+    if (!aiScheduler) {
+      aiScheduler = createAiTurnScheduler({
+        repository: getRepository(),
+        ...(aiOrderDecider ? { decideAiOrder: aiOrderDecider } : {}),
+      });
+    }
+    return aiScheduler;
   };
   const logger = createToolCallLogger({ config: readLogConfig(env), now });
   const contexts = createCoachContexts({ now });
@@ -62,7 +73,7 @@ export function createAgentServer({ env = process.env, fetchImpl = fetch, now = 
       res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       res.end(JSON.stringify(body));
     };
-    if (await handleGameRoute({ req, res, send: sendGameJson, getRepository })) return;
+    if (await handleGameRoute({ req, res, send: sendGameJson, getRepository, getAiScheduler })) return;
     const contextRequest = req.url === '/api/agent/coach-context';
     if ((!contextRequest && req.url !== '/api/agent/run') || req.method !== 'POST') return send(404, { error: 'Not found.' });
     security('request.received', 'received', 'RECEIVED');
@@ -142,7 +153,7 @@ export function createAgentServer({ env = process.env, fetchImpl = fetch, now = 
     result.evidence.logging = log.status();
     return send(200, result);
   });
-  server.on('close', () => { ownedDb?.close(); });
+  server.on('close', () => { aiScheduler?.stop(); ownedDb?.close(); });
   return server;
 }
 
