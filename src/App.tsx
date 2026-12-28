@@ -1,17 +1,21 @@
-import { useState, useRef, type FormEvent } from "react";
+import { useState, useRef, useEffect, type FormEvent } from "react";
 import {
   createGameState,
   getGameSummary,
   submitOrder,
 } from "./game/gameEngine";
 import type { GameState } from "./game/gameEngine";
+import {
+  createPersistedGame,
+  submitPersistedTurn,
+} from "./game/gamePersistenceClient";
 import type { CandidateOrderAdviceResult } from "./agent/candidateOrderSimulation";
 import type { DecisionCoachResult } from "./agent/decisionCoach";
 import type { PostGameAnalysisResult } from "./agent/gameAnalyst";
 import { generateScenarioDemand, type ScenarioDifficulty, type ScenarioType, type ScenarioSelectionResult } from "./agent/scenarioGenerator";
 import { requestAgent, requestCoachContext, AgentRequestError, type ActivityLoggingStatus, type AgentEvidence } from "./agent/agentClient";
 import { AiActivityLogging } from "./agent/AiActivityLogging";
-import { validateParticipantLabel } from "./agent/participantContext";
+import { getParticipantContext, validateParticipantLabel } from "./agent/participantContext";
 import { AiUsageEvidence } from "./agent/AiUsageEvidence";
 
 const currency = new Intl.NumberFormat("en-US", {
@@ -60,6 +64,53 @@ function App() {
   const [selectedScenario, setSelectedScenario] = useState<ScenarioType>("growth");
   const [selectedDifficulty, setSelectedDifficulty] = useState<ScenarioDifficulty>("medium");
   const aiBusy = candidateLoading || decisionCoachLoading || analysisLoading || scenarioLoading;
+  const persistedGameIdRef = useRef<string | null>(null);
+  const gameCreationPromiseRef = useRef<Promise<string | null> | null>(null);
+  const persistenceQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const initializedPersistenceRef = useRef(false);
+  const [persistenceStatus, setPersistenceStatus] = useState<{
+    state: "idle" | "saving" | "saved" | "unavailable";
+    savedRounds: number;
+    gameId?: string;
+  }>({ state: "idle", savedRounds: 0 });
+
+  function startPersistedGame(demandSequence: readonly number[]) {
+    persistedGameIdRef.current = null;
+    persistenceQueueRef.current = Promise.resolve();
+    setPersistenceStatus({ state: "saving", savedRounds: 0 });
+
+    let participant;
+    try {
+      participant = getParticipantContext(participantLabel);
+    } catch {
+      participant = undefined;
+    }
+
+    const creation = createPersistedGame({ demandSequence, participant })
+      .then((result) => {
+        persistedGameIdRef.current = result.game.id;
+        setPersistenceStatus({
+          state: "saved",
+          savedRounds: 0,
+          gameId: result.game.id,
+        });
+        return result.game.id;
+      })
+      .catch(() => {
+        persistedGameIdRef.current = null;
+        setPersistenceStatus({ state: "unavailable", savedRounds: 0 });
+        return null;
+      });
+    gameCreationPromiseRef.current = creation;
+  }
+
+  useEffect(() => {
+    if (initializedPersistenceRef.current || !gameState) {
+      return;
+    }
+    initializedPersistenceRef.current = true;
+    startPersistedGame(gameState.demandSequence);
+  }, []);
 
   if (!gameState) {
     return (
@@ -167,7 +218,9 @@ function App() {
     const demandSequence = generateScenarioDemand({
       scenario: scenarioSelection.scenario, difficulty: scenarioSelection.difficulty, seed: 5,
     });
-    setGameState(createGameState(undefined, demandSequence));
+    const nextState = createGameState(undefined, demandSequence);
+    setGameState(nextState);
+    startPersistedGame(nextState.demandSequence);
     setOrderInput(""); setActionError("");
     setCandidateAdvice(null); setCandidateError(""); setDecisionCoachResult(null);
     setDecisionCoachError(""); setPostGameAnalysis(null); setAnalysisError("");
@@ -219,10 +272,52 @@ function App() {
     const quantity = Number(orderInput);
 
     try {
-      setGameState(submitOrder(gameState, quantity));
+      const roundNumber = gameState.currentWeek;
+      const nextState = submitOrder(gameState, quantity);
+      const retailerAiTrace = decisionCoachResult
+        ? {
+            source: "decision_coach",
+            recommendedOrderQuantity: decisionCoachResult.recommendedOrderQuantity,
+            confidence: decisionCoachResult.confidence,
+            ...(agentEvidence?.runId ? { runId: agentEvidence.runId } : {}),
+          }
+        : candidateAdvice
+          ? {
+              source: "candidate_order_simulation",
+              recommendedOrderQuantity: candidateAdvice.recommendedOrderQuantity,
+              confidence: candidateAdvice.confidence,
+              ...(agentEvidence?.runId ? { runId: agentEvidence.runId } : {}),
+            }
+          : null;
+
+      setGameState(nextState);
       setOrderInput("");
       setActionError("");
 
+      persistenceQueueRef.current = persistenceQueueRef.current.then(async () => {
+        const gameId =
+          persistedGameIdRef.current ??
+          (gameCreationPromiseRef.current ? await gameCreationPromiseRef.current : null);
+        if (!gameId) {
+          return;
+        }
+        setPersistenceStatus((prev) => ({ ...prev, state: "saving", gameId }));
+        try {
+          await submitPersistedTurn({
+            gameId,
+            roundNumber,
+            orderQuantity: quantity,
+            aiTrace: retailerAiTrace,
+          });
+          setPersistenceStatus((prev) => ({
+            state: "saved",
+            savedRounds: Math.max(prev.savedRounds, roundNumber),
+            gameId,
+          }));
+        } catch {
+          setPersistenceStatus((prev) => ({ ...prev, state: "unavailable", gameId }));
+        }
+      });
 
       setCandidateAdvice(null);
       setCandidateError("");
@@ -617,6 +712,15 @@ function App() {
       <footer className="footer-line">
         <span>Retailer</span>
         <span>Week {gameState.currentWeek} of {gameState.config.totalWeeks}</span>
+        <span>
+          {persistenceStatus.state === "saved"
+            ? `DB: saved (${persistenceStatus.savedRounds} rounds)`
+            : persistenceStatus.state === "saving"
+              ? "DB: saving..."
+              : persistenceStatus.state === "unavailable"
+                ? "DB: local-only"
+                : "DB: ready"}
+        </span>
       </footer>
     </main>
   );

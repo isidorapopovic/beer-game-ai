@@ -8,9 +8,20 @@ import { createUsageLedger } from './aiUsageLedger.mjs';
 import { createToolCallLogger, readLogConfig } from './aiToolCallLog.mjs';
 import { createCoachContexts } from './coachContexts.mjs';
 import { createSecurityLog } from './securityLog.mjs';
+import { createSqliteDatabase } from './db/sqliteAdapter.mjs';
+import { createGameRepository } from './db/gameRepository.mjs';
+import { handleGameRoute } from './gameRoutes.mjs';
 
-export function createAgentServer({ env = process.env, fetchImpl = fetch, now = Date.now, onSecurityEvent, requestTimeoutMs } = {}) {
+export function createAgentServer({ env = process.env, fetchImpl = fetch, now = Date.now, onSecurityEvent, requestTimeoutMs, gameRepository } = {}) {
   let policy; let configurationError; let ledger;
+  let ownedDb; let resolvedRepository = gameRepository;
+  const getRepository = () => {
+    if (!resolvedRepository) {
+      ownedDb = createSqliteDatabase(env.GAME_DB_PATH?.trim() || '.local/beer-game.sqlite');
+      resolvedRepository = createGameRepository(ownedDb, { now: () => new Date(now()).toISOString() });
+    }
+    return resolvedRepository;
+  };
   const logger = createToolCallLogger({ config: readLogConfig(env), now });
   const contexts = createCoachContexts({ now });
   const emitSecurity = createSecurityLog({ env, now, onEvent: onSecurityEvent });
@@ -19,7 +30,7 @@ export function createAgentServer({ env = process.env, fetchImpl = fetch, now = 
     if (!env.GEMINI_API_KEY?.trim()) throw new AiPolicyError('CONFIGURATION', 'Gemini is not configured. Set GEMINI_API_KEY on the server, then restart it.');
     ledger = createUsageLedger({ policy, now });
   } catch (error) { configurationError = error; }
-  return createServer(async (req, res) => {
+  const server = createServer(async (req, res) => {
     let log; let terminal = false; let disconnected = false;
     let model; let result; let runError; let workflow = 'unknown'; let executedToolCalls = 0;
     const correlationId = `req_${randomUUID()}`; const startedAt = now();
@@ -46,6 +57,12 @@ export function createAgentServer({ env = process.env, fetchImpl = fetch, now = 
       dailyAllowanceUsd: policy?.dailyBudgetUsd, reconciliationVerified: policy?.reconcileVerified,
       activityLoggingEnabled: logger.enabled,
     });
+    const sendGameJson = (code, body) => {
+      if (res.destroyed) return;
+      res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify(body));
+    };
+    if (await handleGameRoute({ req, res, send: sendGameJson, getRepository })) return;
     const contextRequest = req.url === '/api/agent/coach-context';
     if ((!contextRequest && req.url !== '/api/agent/run') || req.method !== 'POST') return send(404, { error: 'Not found.' });
     security('request.received', 'received', 'RECEIVED');
@@ -125,6 +142,8 @@ export function createAgentServer({ env = process.env, fetchImpl = fetch, now = 
     result.evidence.logging = log.status();
     return send(200, result);
   });
+  server.on('close', () => { ownedDb?.close(); });
+  return server;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

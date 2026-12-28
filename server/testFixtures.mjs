@@ -20,7 +20,7 @@ export function testEnvironment(t, overrides = {}) {
   const root = resolve('.local/tests'); mkdirSync(root, { recursive: true });
   const dir = mkdtempSync(join(root, 'ai-'));
   t.after(() => { if (!dir.startsWith(root + '\\') && !dir.startsWith(root + '/')) throw new Error('Unsafe cleanup path'); rmSync(dir, { recursive: true, force: true }); });
-  return { GEMINI_API_KEY: 'test-secret', GEMINI_MODEL: DEFAULT_MODEL, AI_USAGE_LEDGER_PATH: join(dir, 'ledger.json'), ...overrides };
+  return { GEMINI_API_KEY: 'test-secret', GEMINI_MODEL: DEFAULT_MODEL, AI_USAGE_LEDGER_PATH: join(dir, 'ledger.json'), GAME_DB_PATH: join(dir, 'beer-game.sqlite'), ...overrides };
 }
 export function finalFor(workflow, input) {
   const common = { summary: 'Verified result.', confidence: 'medium', completed: true };
