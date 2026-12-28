@@ -21,6 +21,7 @@ async function defaultDecideAiOrder({ game, participant, roleState, observedDema
 export function createAiTurnScheduler({
   repository,
   decideAiOrder = defaultDecideAiOrder,
+  onMoveSubmitted,
   onError,
 } = {}) {
   if (!repository) {
@@ -67,6 +68,12 @@ export function createAiTurnScheduler({
           actorType: 'ai',
           aiTrace: decision.aiTrace ?? null,
         });
+
+        try {
+          onMoveSubmitted?.(result);
+        } catch (callbackError) {
+          onError?.(callbackError, { gameId: game.id, roundNumber, role: participant.role });
+        }
 
         if (result.roundResolved && result.game.status === 'in_progress' && !stopped) {
           scheduleRound(game.id, result.game.currentRound);

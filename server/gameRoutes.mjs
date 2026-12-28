@@ -6,7 +6,10 @@ import {
   InvalidTurnError,
   RoleConflictError,
   RoleForbiddenError,
+  UnauthorizedTokenError,
+  normalizeRole,
 } from './db/gameRepository.mjs';
+import { broadcastMoveEvents } from './multiplayer/roomEventBroker.mjs';
 
 const GAME_ID_PATTERN = /^game_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const JOIN_CODE_PATTERN = /^[A-Z2-9]{6}$/i;
@@ -21,6 +24,33 @@ function assertGameIdOrJoinCode(value) {
     throw new InvalidTurnError('Invalid room ID or join code.');
   }
   return value;
+}
+
+function extractPlayerToken(req, parsedUrl, { allowQuery = false } = {}) {
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader === 'string' && /^Bearer\s+/i.test(authHeader)) {
+    return authHeader.replace(/^Bearer\s+/i, '').trim();
+  }
+  const headerToken = req.headers['x-player-token'];
+  if (typeof headerToken === 'string' && headerToken.trim()) {
+    return headerToken.trim();
+  }
+  if (allowQuery && parsedUrl) {
+    const queryToken = parsedUrl.searchParams.get('token');
+    if (queryToken && queryToken.trim()) {
+      return queryToken.trim();
+    }
+  }
+  return null;
+}
+
+function stripSecretGameFields(game) {
+  if (!game) return game;
+  if (game.status === 'completed' || game.visibilityMode === 'full_visibility') {
+    return game;
+  }
+  const { demandSequence: _hidden, ...safeGame } = game;
+  return safeGame;
 }
 
 async function readJsonBody(req) {
@@ -53,7 +83,8 @@ function sendError(send, error) {
     error instanceof DuplicateMoveError ||
     error instanceof InvalidTurnError ||
     error instanceof RoleConflictError ||
-    error instanceof RoleForbiddenError
+    error instanceof RoleForbiddenError ||
+    error instanceof UnauthorizedTokenError
   ) {
     send(error.status, { error: error.message, code: error.code });
     return;
@@ -67,8 +98,9 @@ function sendError(send, error) {
   send(400, { error: error instanceof Error ? error.message : 'Invalid game request.', code: 'INVALID_INPUT' });
 }
 
-export async function handleGameRoute({ req, send, getRepository, getAiScheduler }) {
-  const pathname = new URL(req.url ?? '/', 'http://localhost').pathname;
+export async function handleGameRoute({ req, res, send, getRepository, getAiScheduler, roomBroker }) {
+  const parsedUrl = new URL(req.url ?? '/', 'http://localhost');
+  const pathname = parsedUrl.pathname;
   const isGamesRoute = pathname === '/api/games' || pathname.startsWith('/api/games/');
   const isRoomsRoute = pathname === '/api/rooms' || pathname.startsWith('/api/rooms/');
   if (!isGamesRoute && !isRoomsRoute) {
@@ -129,7 +161,15 @@ export async function handleGameRoute({ req, send, getRepository, getAiScheduler
       return true;
     }
 
-    // Multiplayer room routes with transactional lockstep barrier & async AI scheduling.
+    // Reconnect hydration via player token (must be matched before /api/rooms/:idOrCode).
+    if (pathname === '/api/rooms/hydrate' && req.method === 'GET') {
+      const token = extractPlayerToken(req, parsedUrl, { allowQuery: false });
+      const hydrated = getRepository().hydrateByPlayerToken(token);
+      send(200, hydrated);
+      return true;
+    }
+
+    // Multiplayer room routes with transactional lockstep barrier, role-scoped projection, and SSE.
     if (pathname === '/api/rooms' && req.method === 'POST') {
       const body = await readJsonBody(req);
       if (!isPlainObject(body)) {
@@ -154,19 +194,66 @@ export async function handleGameRoute({ req, send, getRepository, getAiScheduler
         demandSequence: body.demandSequence,
         rules: body.rules,
         host,
+        visibilityMode: body.visibilityMode,
       });
 
       // Fire-and-forget so LLM/AI latency never blocks room creation HTTP response.
       getAiScheduler?.().scheduleRound(created.game.id, 1);
 
-      send(201, created);
+      const safeGame = stripSecretGameFields(created.game);
+      send(201, {
+        ...created,
+        game: safeGame,
+        ...(created.game.visibilityMode === 'role_scoped' ? { currentRoundState: undefined } : {}),
+      });
+      return true;
+    }
+
+    const viewMatch = /^\/api\/rooms\/([^/]+)\/view$/.exec(pathname);
+    if (viewMatch && req.method === 'GET') {
+      const idOrCode = assertGameIdOrJoinCode(decodeURIComponent(viewMatch[1]));
+      const token = extractPlayerToken(req, parsedUrl, { allowQuery: true });
+      const repo = getRepository();
+      const auth = repo.authenticatePlayerToken(token, idOrCode);
+      send(200, repo.projectRoomForViewer(auth.game.id, auth.participant.role));
+      return true;
+    }
+
+    const eventsMatch = /^\/api\/rooms\/([^/]+)\/events$/.exec(pathname);
+    if (eventsMatch && req.method === 'GET') {
+      const idOrCode = assertGameIdOrJoinCode(decodeURIComponent(eventsMatch[1]));
+      const token = extractPlayerToken(req, parsedUrl, { allowQuery: true });
+      const repo = getRepository();
+      const auth = repo.authenticatePlayerToken(token, idOrCode);
+      const summary = repo.getPublicRoomSummary(auth.game.id);
+      roomBroker.subscribe({
+        gameId: auth.game.id,
+        req,
+        res,
+        initialPayload: {
+          type: 'connected',
+          gameId: auth.game.id,
+          joinCode: auth.game.joinCode,
+          role: auth.participant.role,
+          currentRound: auth.game.currentRound,
+          status: auth.game.status,
+          barrier: summary.barrier,
+        },
+      });
       return true;
     }
 
     const roomMatch = /^\/api\/rooms\/([^/]+)$/.exec(pathname);
     if (roomMatch && req.method === 'GET') {
       const idOrCode = assertGameIdOrJoinCode(decodeURIComponent(roomMatch[1]));
-      send(200, getRepository().getRoomSnapshot(idOrCode));
+      const token = extractPlayerToken(req, parsedUrl, { allowQuery: false });
+      const repo = getRepository();
+      if (token) {
+        const auth = repo.authenticatePlayerToken(token, idOrCode);
+        send(200, repo.projectRoomForViewer(auth.game.id, auth.participant.role));
+      } else {
+        send(200, repo.getPublicRoomSummary(idOrCode));
+      }
       return true;
     }
 
@@ -187,7 +274,18 @@ export async function handleGameRoute({ req, send, getRepository, getAiScheduler
         sessionId,
         displayLabel,
       });
-      send(200, joined);
+
+      roomBroker?.broadcast(joined.game.id, 'player_joined', {
+        gameId: joined.game.id,
+        joinCode: joined.game.joinCode,
+        role: joined.participant.role,
+        displayLabel: joined.participant.displayLabel,
+      });
+
+      send(200, {
+        ...joined,
+        game: stripSecretGameFields(joined.game),
+      });
       return true;
     }
 
@@ -202,22 +300,48 @@ export async function handleGameRoute({ req, send, getRepository, getAiScheduler
         throw new InvalidTurnError('aiTrace must be an object or null.');
       }
 
-      const result = getRepository().submitRoleMove({
+      const repo = getRepository();
+      const token = extractPlayerToken(req, parsedUrl, { allowQuery: false });
+      let sessionId = typeof body.sessionId === 'string' ? body.sessionId : null;
+      if (token) {
+        const auth = repo.authenticatePlayerToken(token, idOrCode);
+        const requestedRole = normalizeRole(body.role);
+        if (requestedRole !== auth.participant.role) {
+          throw new RoleForbiddenError('Player token does not match the requested role.');
+        }
+        sessionId = auth.participant.sessionId ?? sessionId;
+      }
+
+      const result = repo.submitRoleMove({
         gameIdOrCode: idOrCode,
         roundNumber: body.roundNumber,
         role: body.role,
         orderQuantity: body.orderQuantity,
         actorType: 'human',
-        sessionId: typeof body.sessionId === 'string' ? body.sessionId : null,
+        sessionId,
         aiTrace: body.aiTrace ?? null,
       });
+
+      broadcastMoveEvents(roomBroker, result);
 
       // Trigger AI roles asynchronously (non-blocking) for the active round.
       if (result.game.status === 'in_progress') {
         getAiScheduler?.().scheduleRound(result.game.id, result.game.currentRound);
       }
 
-      send(201, result);
+      const fullVisibility =
+        result.game.status === 'completed' || result.game.visibilityMode === 'full_visibility';
+      if (fullVisibility) {
+        send(201, result);
+      } else {
+        send(201, {
+          game: stripSecretGameFields(result.game),
+          move: result.move,
+          roundResolved: result.roundResolved,
+          barrier: result.barrier,
+          view: repo.projectRoomForViewer(result.game.id, result.move.role),
+        });
+      }
       return true;
     }
 

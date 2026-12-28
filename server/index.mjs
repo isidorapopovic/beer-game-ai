@@ -11,12 +11,17 @@ import { createSecurityLog } from './securityLog.mjs';
 import { createSqliteDatabase } from './db/sqliteAdapter.mjs';
 import { createGameRepository } from './db/gameRepository.mjs';
 import { createAiTurnScheduler } from './multiplayer/aiTurnScheduler.mjs';
+import {
+  broadcastMoveEvents,
+  createRoomEventBroker,
+} from './multiplayer/roomEventBroker.mjs';
 import { handleGameRoute } from './gameRoutes.mjs';
 
 export function createAgentServer({ env = process.env, fetchImpl = fetch, now = Date.now, onSecurityEvent, requestTimeoutMs, gameRepository, aiOrderDecider } = {}) {
   let policy; let configurationError; let ledger;
   let ownedDb; let resolvedRepository = gameRepository;
   let aiScheduler;
+  const roomBroker = createRoomEventBroker({ now: () => new Date(now()).toISOString() });
   const getRepository = () => {
     if (!resolvedRepository) {
       ownedDb = createSqliteDatabase(env.GAME_DB_PATH?.trim() || '.local/beer-game.sqlite');
@@ -28,6 +33,7 @@ export function createAgentServer({ env = process.env, fetchImpl = fetch, now = 
     if (!aiScheduler) {
       aiScheduler = createAiTurnScheduler({
         repository: getRepository(),
+        onMoveSubmitted: (result) => broadcastMoveEvents(roomBroker, result),
         ...(aiOrderDecider ? { decideAiOrder: aiOrderDecider } : {}),
       });
     }
@@ -73,7 +79,7 @@ export function createAgentServer({ env = process.env, fetchImpl = fetch, now = 
       res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       res.end(JSON.stringify(body));
     };
-    if (await handleGameRoute({ req, res, send: sendGameJson, getRepository, getAiScheduler })) return;
+    if (await handleGameRoute({ req, res, send: sendGameJson, getRepository, getAiScheduler, roomBroker })) return;
     const contextRequest = req.url === '/api/agent/coach-context';
     if ((!contextRequest && req.url !== '/api/agent/run') || req.method !== 'POST') return send(404, { error: 'Not found.' });
     security('request.received', 'received', 'RECEIVED');
@@ -153,7 +159,7 @@ export function createAgentServer({ env = process.env, fetchImpl = fetch, now = 
     result.evidence.logging = log.status();
     return send(200, result);
   });
-  server.on('close', () => { aiScheduler?.stop(); ownedDb?.close(); });
+  server.on('close', () => { aiScheduler?.stop(); roomBroker.closeAll(); ownedDb?.close(); });
   return server;
 }
 

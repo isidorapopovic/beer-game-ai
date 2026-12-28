@@ -157,6 +157,7 @@ test('concurrent same-millisecond HTTP submissions advance round exactly once an
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
+        visibilityMode: 'full_visibility',
         roles: { retailer: 'human', wholesaler: 'human', distributor: 'human', manufacturer: 'human' },
         demandSequence: [4, 6, 8],
       }),
@@ -244,6 +245,7 @@ test('async AI scheduler does not block HTTP requests and chains next-round AI m
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
+        visibilityMode: 'full_visibility',
         roles: {
           retailer: 'human',
           wholesaler: 'ai',

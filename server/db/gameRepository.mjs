@@ -23,6 +23,7 @@ const AI_ROLE_LABELS = {
 };
 
 const JOIN_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const PLAYER_TOKEN_PATTERN = /^ptok_[A-Za-z0-9_-]{43}$/;
 const ROLE_ORDER = new Map(SUPPLY_CHAIN_ROLES.map((role, index) => [role, index]));
 const GAME_ID_PREFIX_PATTERN = /^game_/i;
 
@@ -69,6 +70,40 @@ export class RoleForbiddenError extends Error {
     this.status = 403;
     this.code = 'ROLE_FORBIDDEN';
   }
+}
+
+export class UnauthorizedTokenError extends Error {
+  constructor(message = 'Valid player token required.') {
+    super(message);
+    this.name = 'UnauthorizedTokenError';
+    this.status = 401;
+    this.code = 'UNAUTHORIZED';
+  }
+}
+
+function generatePlayerToken() {
+  return `ptok_${randomBytes(32).toString('base64url')}`;
+}
+
+function sanitizeParticipant(participant) {
+  return {
+    id: participant.id,
+    gameId: participant.gameId,
+    role: participant.role,
+    controllerType: participant.controllerType,
+    displayLabel: participant.displayLabel ?? null,
+    policyName: participant.policyName ?? null,
+    claimed: Boolean(participant.sessionId || participant.playerToken),
+    createdAt: participant.createdAt,
+  };
+}
+
+function validateVisibilityMode(input) {
+  const mode = input ?? 'role_scoped';
+  if (mode !== 'role_scoped' && mode !== 'full_visibility') {
+    throw new InvalidTurnError('visibilityMode must be "role_scoped" or "full_visibility".');
+  }
+  return mode;
 }
 
 export function normalizeRole(role) {
@@ -149,6 +184,7 @@ function mapGameRow(row) {
     joinCode: row.join_code ?? null,
     mode: row.mode,
     status: row.status,
+    visibilityMode: row.visibility_mode ?? 'role_scoped',
     currentRound: Number(row.current_round),
     totalRounds: Number(row.total_rounds),
     rules: parseJson(row.rules_json),
@@ -165,6 +201,7 @@ function mapParticipantRow(row) {
     role: row.role,
     controllerType: row.controller_type,
     sessionId: row.session_id ?? null,
+    playerToken: row.player_token ?? null,
     displayLabel: row.display_label ?? null,
     policyName: row.policy_name ?? null,
     createdAt: row.created_at,
@@ -463,9 +500,10 @@ export function createGameRepository(db, { now = () => new Date().toISOString() 
       });
     },
 
-    createMultiplayerRoom({ roles, demandSequence, rules, host } = {}) {
+    createMultiplayerRoom({ roles, demandSequence, rules, host, visibilityMode = 'role_scoped' } = {}) {
       const validatedRules = validateSimulationRules(rules ?? DEFAULT_SIMULATION_RULES);
       const validatedDemand = validateDemandSequence(demandSequence ?? [...CUSTOMER_DEMAND]);
+      const validatedVisibility = validateVisibilityMode(visibilityMode);
       const assignments = validateRoleAssignments(roles);
 
       let hostRole = null;
@@ -481,6 +519,7 @@ export function createGameRepository(db, { now = () => new Date().toISOString() 
 
       const timestamp = now();
       const gameId = `game_${randomUUID()}`;
+      const hostPlayerToken = hostRole ? generatePlayerToken() : null;
 
       return db.transaction((tx) => {
         let insertedJoinCode = null;
@@ -489,13 +528,14 @@ export function createGameRepository(db, { now = () => new Date().toISOString() 
           try {
             tx.run(
               `INSERT INTO games (
-                id, join_code, mode, status, current_round, total_rounds, rules_json, demand_sequence_json, created_at, updated_at
-              ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+                id, join_code, mode, status, visibility_mode, current_round, total_rounds, rules_json, demand_sequence_json, created_at, updated_at
+              ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
               [
                 gameId,
                 candidateCode,
                 'multiplayer',
                 'in_progress',
+                validatedVisibility,
                 1,
                 validatedDemand.length,
                 JSON.stringify(validatedRules),
@@ -522,14 +562,15 @@ export function createGameRepository(db, { now = () => new Date().toISOString() 
           const isHost = hostRole === role;
           tx.run(
             `INSERT INTO game_participants (
-              id, game_id, role, controller_type, session_id, display_label, policy_name, created_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+              id, game_id, role, controller_type, session_id, player_token, display_label, policy_name, created_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
             [
               `part_${randomUUID()}`,
               gameId,
               role,
               controllerType,
               isHost ? (host.sessionId ?? null) : null,
+              isHost ? hostPlayerToken : null,
               controllerType === 'ai'
                 ? AI_ROLE_LABELS[role]
                 : (isHost ? (host.displayLabel ?? null) : null),
@@ -544,7 +585,8 @@ export function createGameRepository(db, { now = () => new Date().toISOString() 
         const { moves: _moves, ...barrier } = buildBarrierSummary(tx, gameId, 1);
         return {
           game,
-          participants,
+          participants: participants.map(sanitizeParticipant),
+          ...(hostPlayerToken ? { playerToken: hostPlayerToken, hostRole } : {}),
           currentRoundState: createInitialRoundState({ rules: validatedRules }),
           barrier,
         };
@@ -576,9 +618,10 @@ export function createGameRepository(db, { now = () => new Date().toISOString() 
           throw new RoleConflictError(`Role "${canonicalRole}" is already claimed by another player.`);
         }
 
+        const playerToken = participant.playerToken ?? generatePlayerToken();
         tx.run(
-          'UPDATE game_participants SET session_id = $1, display_label = $2 WHERE id = $3',
-          [sessionId, displayLabel ?? participant.displayLabel ?? null, participant.id],
+          'UPDATE game_participants SET session_id = $1, display_label = $2, player_token = $3 WHERE id = $4',
+          [sessionId, displayLabel ?? participant.displayLabel ?? null, playerToken, participant.id],
         );
 
         const updatedParticipants = loadParticipants(tx, gameId);
@@ -586,11 +629,196 @@ export function createGameRepository(db, { now = () => new Date().toISOString() 
         const { moves: _moves, ...barrier } = buildBarrierSummary(tx, gameId, game.currentRound);
         return {
           game,
-          participant: updatedParticipant,
-          participants: updatedParticipants,
+          playerToken,
+          participant: sanitizeParticipant(updatedParticipant),
+          participants: updatedParticipants.map(sanitizeParticipant),
           barrier,
         };
       });
+    },
+
+    authenticatePlayerToken(playerToken, expectedGameIdOrCode = null) {
+      if (typeof playerToken !== 'string' || !PLAYER_TOKEN_PATTERN.test(playerToken)) {
+        throw new UnauthorizedTokenError('Valid player token required.');
+      }
+
+      const row = db.get('SELECT * FROM game_participants WHERE player_token = $1', [playerToken]);
+      if (!row) {
+        throw new UnauthorizedTokenError('Player token was not recognized.');
+      }
+
+      const participant = mapParticipantRow(row);
+      if (expectedGameIdOrCode !== null && expectedGameIdOrCode !== undefined) {
+        const expectedGameId = resolveGameId(db, expectedGameIdOrCode);
+        if (participant.gameId !== expectedGameId) {
+          throw new RoleForbiddenError('Player token does not belong to this room.');
+        }
+      }
+
+      const game = loadGame(db, participant.gameId);
+      return { participant, game };
+    },
+
+    projectRoomForViewer(gameIdOrCode, viewerRole) {
+      const canonicalRole = normalizeRole(viewerRole);
+      const gameId = resolveGameId(db, gameIdOrCode);
+      const game = loadGame(db, gameId);
+      const participants = loadParticipants(db, gameId);
+      const viewerParticipant = participants.find((entry) => entry.role === canonicalRole);
+      if (!viewerParticipant) {
+        throw new GameNotFoundError(`Role "${canonicalRole}" was not found in room "${gameId}".`);
+      }
+
+      const fullVisibility = game.status === 'completed' || game.visibilityMode === 'full_visibility';
+      const { moves: _barrierMoves, ...barrier } = buildBarrierSummary(db, gameId, game.currentRound);
+
+      // Query ONLY this role's persisted rows at the SQL boundary when role-scoped.
+      const viewerStateRows = db
+        .all(
+          'SELECT * FROM round_states WHERE game_id = $1 AND role = $2 ORDER BY round_number ASC',
+          [gameId, canonicalRole],
+        )
+        .map(mapRoundStateRow);
+
+      const currentRoundMoveRow = db.get(
+        'SELECT order_quantity, created_at FROM moves WHERE game_id = $1 AND round_number = $2 AND role = $3',
+        [gameId, game.currentRound, canonicalRole],
+      );
+
+      const initialRoleState = createInitialRoundState({ rules: game.rules }).roles[canonicalRole];
+      const latestRow = viewerStateRows.length > 0 ? viewerStateRows[viewerStateRows.length - 1] : null;
+      const inventory = latestRow ? latestRow.endingInventory : initialRoleState.inventory;
+      const backorders = latestRow ? latestRow.endingBackorders : initialRoleState.backorders;
+      const incomingShipments = latestRow ? latestRow.incomingShipments : initialRoleState.incomingShipments;
+      const incomingOrders = latestRow ? latestRow.incomingOrders : initialRoleState.incomingOrders;
+
+      let immediateDownstreamOrder = null;
+      if (canonicalRole === 'retailer') {
+        immediateDownstreamOrder = game.status === 'completed'
+          ? (latestRow ? latestRow.incomingDemand : null)
+          : game.demandSequence[game.currentRound - 1];
+      } else if (game.rules.orderDelayWeeks > 0) {
+        immediateDownstreamOrder = incomingOrders
+          .filter((entry) => entry.arrivalRound === game.currentRound)
+          .reduce((sum, entry) => sum + entry.quantity, 0);
+      } else {
+        // Only reveal the downstream order already resolved in the previous round, never a live mid-round order.
+        immediateDownstreamOrder = latestRow ? latestRow.incomingDemand : null;
+      }
+
+      const history = viewerStateRows.map((row) => ({
+        roundNumber: row.roundNumber,
+        openingInventory: row.openingInventory,
+        openingBackorders: row.openingBackorders,
+        incomingShipment: row.incomingShipment,
+        immediateDownstreamOrder: row.incomingDemand,
+        orderPlaced: row.orderPlaced,
+        unitsShipped: row.unitsShipped,
+        newlyBackorderedUnits: row.newlyBackorderedUnits,
+        endingInventory: row.endingInventory,
+        endingBackorders: row.endingBackorders,
+        holdingCost: row.holdingCost,
+        backorderCost: row.backorderCost,
+        totalCost: row.totalCost,
+        incomingShipments: row.incomingShipments,
+        incomingOrders: row.incomingOrders,
+        resolvedAt: row.resolvedAt,
+        ...(canonicalRole === 'retailer' || fullVisibility ? { customerDemand: row.customerDemand } : {}),
+      }));
+
+      const totals = viewerStateRows.reduce(
+        (acc, row) => ({
+          totalHoldingCost: acc.totalHoldingCost + row.holdingCost,
+          totalBackorderCost: acc.totalBackorderCost + row.backorderCost,
+          totalCost: acc.totalCost + row.totalCost,
+        }),
+        { totalHoldingCost: 0, totalBackorderCost: 0, totalCost: 0 },
+      );
+
+      const gameView = {
+        id: game.id,
+        joinCode: game.joinCode,
+        mode: game.mode,
+        status: game.status,
+        visibilityMode: game.visibilityMode,
+        currentRound: game.currentRound,
+        totalRounds: game.totalRounds,
+        rules: game.rules,
+        ...(fullVisibility ? { demandSequence: game.demandSequence } : {}),
+      };
+
+      const result = {
+        fullVisibility,
+        game: gameView,
+        viewer: {
+          role: canonicalRole,
+          displayLabel: viewerParticipant.displayLabel,
+          controllerType: viewerParticipant.controllerType,
+          hasSubmittedCurrentRound: Boolean(currentRoundMoveRow),
+          currentRoundOrderPlaced: currentRoundMoveRow ? Number(currentRoundMoveRow.order_quantity) : null,
+        },
+        roleState: {
+          role: canonicalRole,
+          round: game.currentRound,
+          inventory,
+          backlog: backorders,
+          backorders,
+          incomingShipments,
+          immediateDownstreamOrder,
+        },
+        history,
+        totals,
+        participants: participants.map(sanitizeParticipant),
+        barrier,
+      };
+
+      if (fullVisibility) {
+        const snapshot = this.getGameSnapshot(gameId);
+        result.fullSnapshot = {
+          currentRoundState: snapshot.currentRoundState,
+          roundStates: snapshot.roundStates,
+          moves: snapshot.moves,
+        };
+      }
+
+      return result;
+    },
+
+    hydrateByPlayerToken(playerToken) {
+      const { participant } = this.authenticatePlayerToken(playerToken);
+      return this.projectRoomForViewer(participant.gameId, participant.role);
+    },
+
+    getPublicRoomSummary(gameIdOrCode) {
+      const gameId = resolveGameId(db, gameIdOrCode);
+      const game = loadGame(db, gameId);
+      const fullVisibility = game.status === 'completed' || game.visibilityMode === 'full_visibility';
+      if (fullVisibility) {
+        const snapshot = this.getRoomSnapshot(gameId);
+        return {
+          ...snapshot,
+          participants: snapshot.participants.map(sanitizeParticipant),
+          fullVisibility: true,
+        };
+      }
+
+      const participants = loadParticipants(db, gameId);
+      const { moves: _moves, ...barrier } = buildBarrierSummary(db, gameId, game.currentRound);
+      return {
+        fullVisibility: false,
+        game: {
+          id: game.id,
+          joinCode: game.joinCode,
+          mode: game.mode,
+          status: game.status,
+          visibilityMode: game.visibilityMode,
+          currentRound: game.currentRound,
+          totalRounds: game.totalRounds,
+          rules: game.rules,
+        },
+        participants: participants.map(sanitizeParticipant),
+        barrier,
+      };
     },
 
     submitRoleMove({
