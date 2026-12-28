@@ -23,6 +23,7 @@ import { handleGameRoute } from './gameRoutes.mjs';
 
 export function createAgentServer({ env = process.env, fetchImpl = fetch, now = Date.now, onSecurityEvent, requestTimeoutMs, gameRepository, aiOrderDecider, onGameCompleted } = {}) {
   let policy; let configurationError; let ledger;
+  const publicOrigin = env.PUBLIC_ORIGIN?.trim();
   let ownedDb; let resolvedRepository = gameRepository;
   let aiScheduler;
   const roomBroker = createRoomEventBroker({ now: () => new Date(now()).toISOString() });
@@ -57,7 +58,6 @@ export function createAgentServer({ env = process.env, fetchImpl = fetch, now = 
     }
     return aiScheduler;
   };
-  const publicOrigin = env.PUBLIC_ORIGIN?.trim();
   const logger = createToolCallLogger({ config: readLogConfig(env), now });
   const contexts = createCoachContexts({ now });
   const emitSecurity = createSecurityLog({ env, now, onEvent: onSecurityEvent });
