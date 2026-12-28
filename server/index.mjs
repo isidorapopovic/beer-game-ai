@@ -97,7 +97,8 @@ export function createAgentServer({ env = process.env, fetchImpl = fetch, now = 
       res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       res.end(JSON.stringify(body));
     };
-    if (await handleGameRoute({ req, res, send: sendGameJson, getRepository, getAiScheduler, roomBroker })) return;
+    const benchmarksPath = env.ANALYTICS_BENCHMARKS_PATH?.trim() || '.local/lakehouse/serving/cohort_benchmarks.json';
+    if (await handleGameRoute({ req, res, send: sendGameJson, getRepository, getAiScheduler, roomBroker, benchmarksPath })) return;
     const contextRequest = req.url === '/api/agent/coach-context';
     if ((!contextRequest && req.url !== '/api/agent/run') || req.method !== 'POST') return send(404, { error: 'Not found.' });
     security('request.received', 'received', 'RECEIVED');

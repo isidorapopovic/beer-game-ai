@@ -20,6 +20,7 @@
     "test:security:browser": "node server/verifySecurityBrowser.mjs --require-automation",
     "logs:export": "node server/exportAiToolCallLog.mjs",
     "analytics:export": "node --env-file-if-exists=.env server/analytics/sessionExporter.mjs",
+    "analytics:run": "node --env-file-if-exists=.env server/analytics/runPipelineCli.mjs",
     "test:logging": "node server/loggingSmoke.mjs"
   },
   "dependencies": {

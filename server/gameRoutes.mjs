@@ -1,3 +1,5 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { HTTP_BODY_BYTES } from './aiPolicy.mjs';
 import { validateParticipant } from '../src/agent/participantContext.ts';
 import {
@@ -98,16 +100,53 @@ function sendError(send, error) {
   send(400, { error: error instanceof Error ? error.message : 'Invalid game request.', code: 'INVALID_INPUT' });
 }
 
-export async function handleGameRoute({ req, res, send, getRepository, getAiScheduler, roomBroker }) {
+export async function handleGameRoute({
+  req,
+  res,
+  send,
+  getRepository,
+  getAiScheduler,
+  roomBroker,
+  benchmarksPath = '.local/lakehouse/serving/cohort_benchmarks.json',
+}) {
   const parsedUrl = new URL(req.url ?? '/', 'http://localhost');
   const pathname = parsedUrl.pathname;
   const isGamesRoute = pathname === '/api/games' || pathname.startsWith('/api/games/');
   const isRoomsRoute = pathname === '/api/rooms' || pathname.startsWith('/api/rooms/');
-  if (!isGamesRoute && !isRoomsRoute) {
+  const isAnalyticsRoute = pathname === '/api/analytics/benchmarks';
+  if (!isGamesRoute && !isRoomsRoute && !isAnalyticsRoute) {
     return false;
   }
 
   try {
+    // Read-only Gold serving endpoint (never spins up Spark on HTTP GET).
+    if (isAnalyticsRoute) {
+      if (req.method !== 'GET') {
+        send(405, { error: 'Method not allowed.', code: 'METHOD_NOT_ALLOWED' });
+        return true;
+      }
+      const target = resolve(benchmarksPath);
+      if (!existsSync(target)) {
+        send(200, {
+          available: false,
+          reason: 'Benchmarks have not been generated yet. Run npm run analytics:run after completing at least one game.',
+        });
+        return true;
+      }
+      try {
+        const parsed = JSON.parse(readFileSync(target, 'utf8'));
+        if (!isPlainObject(parsed)) {
+          throw new Error('Invalid benchmarks payload.');
+        }
+        send(200, { available: true, ...parsed });
+      } catch {
+        send(200, {
+          available: false,
+          reason: 'Benchmarks snapshot could not be read.',
+        });
+      }
+      return true;
+    }
     // Legacy single-player routes.
     if (pathname === '/api/games' && req.method === 'POST') {
       const body = await readJsonBody(req);

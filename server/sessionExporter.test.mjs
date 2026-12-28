@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { createSqliteDatabase } from './db/sqliteAdapter.mjs';
 import { createGameRepository } from './db/gameRepository.mjs';
 import { createSessionExporter, getSessionExportPath } from './analytics/sessionExporter.mjs';
+import { createAgentServer } from './index.mjs';
 
 function createTempDir(t) {
   const root = resolve('.local/tests');
@@ -129,5 +130,56 @@ test('exportSession and backfillCompletedSessions are strictly idempotent and sk
     assert.equal(readFileSync(g1Path, 'utf8'), originalContent);
   } finally {
     db.close();
+  }
+});
+
+test('GET /api/analytics/benchmarks returns graceful unavailable state then serves Gold snapshot', async (t) => {
+  const dir = createTempDir(t);
+  const benchmarksPath = join(dir, 'serving', 'cohort_benchmarks.json');
+  const server = createAgentServer({
+    env: {
+      GAME_DB_PATH: join(dir, 'beer-game.sqlite'),
+      ANALYTICS_LANDING_DIR: join(dir, 'lakehouse', 'sessions'),
+      ANALYTICS_BENCHMARKS_PATH: benchmarksPath,
+    },
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    const missingRes = await fetch(`${base}/api/analytics/benchmarks`);
+    assert.equal(missingRes.status, 200);
+    const missing = await missingRes.json();
+    assert.equal(missing.available, false);
+    assert.match(missing.reason, /analytics:run/);
+
+    const methodDenied = await fetch(`${base}/api/analytics/benchmarks`, { method: 'POST' });
+    assert.equal(methodDenied.status, 405);
+
+    const originDenied = await fetch(`${base}/api/analytics/benchmarks`, {
+      headers: { Origin: 'https://attacker.invalid' },
+    });
+    assert.equal(originDenied.status, 403);
+
+    mkdirSync(join(dir, 'serving'), { recursive: true });
+    writeFileSync(
+      benchmarksPath,
+      JSON.stringify({
+        schemaVersion: '1.0',
+        summary: { totalGames: 3, totalRoleRuns: 12 },
+        cohorts: [{ game_mode: 'single_player', role: 'retailer', cost_p50: 42 }],
+      }),
+    );
+
+    const readyRes = await fetch(`${base}/api/analytics/benchmarks`);
+    assert.equal(readyRes.status, 200);
+    const ready = await readyRes.json();
+    assert.equal(ready.available, true);
+    assert.equal(ready.schemaVersion, '1.0');
+    assert.equal(ready.summary.totalGames, 3);
+    assert.equal(ready.cohorts[0].cost_p50, 42);
+  } finally {
+    server.closeAllConnections();
+    await new Promise((r) => server.close(r));
   }
 });
